@@ -1,0 +1,36 @@
+[package]
+name = "conduit"
+version = "0.1.0"
+description = "Conduit: local-first AI workstation"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "conduit_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+
+# SQLite with FTS5 compiled in (no system sqlite needed).
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# Used from Slice 2 onward; declared now so Cargo.lock stays stable.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "fs"] }
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

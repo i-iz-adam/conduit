@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+/* Design tokens lifted from the prototype: #0D0F12 canvas, #15181E cards, 1px #232730 borders. */
+@theme {
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+  --color-obsidian: #0d0f12;
+  --color-rail: #0a0c0f;
+  --color-slatecard: #15181e;
+  --color-surface: #1b1f28;
+  --color-borderline: #232730;
+  --color-accent: #6366f1;
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    background: #0d0f12;
+    color: #e2e8f0;
+    font-family: var(--font-sans);
+    user-select: none;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  input, textarea, code, pre, [contenteditable] { user-select: text; }
+  * { border-color: #232730; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 9999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); }
+}
+
+.workbench-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
