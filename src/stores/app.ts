@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ipc, type BootstrapPayload, type Workspace } from "../lib/ipc";
+import { ipc, type BootstrapPayload, type RouterPill, type Workspace } from "../lib/ipc";
 import type { ViewId } from "../views/registry";
 
 interface AppState {
@@ -13,6 +13,7 @@ interface AppState {
 
   init: () => Promise<void>;
   setView: (v: ViewId) => void;
+  setPill: (p: RouterPill | null) => void;
   selectWorkspace: (id: string) => Promise<void>;
   openFolderAsWorkspace: () => Promise<void>;
 }
@@ -43,6 +44,8 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setView: (activeView) => set({ activeView }),
+
+  setPill: (routerPill) => set((s) => (s.info ? { info: { ...s.info, routerPill } } : s)),
 
   selectWorkspace: async (id) => {
     set({ activeWorkspaceId: id });

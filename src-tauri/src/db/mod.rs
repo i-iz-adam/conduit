@@ -8,8 +8,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod providers;
+pub use providers::{AccountRow, AuditEntry, ModelRow, NewAccount, NewModel};
+
 const SCHEMA_V1: &str = include_str!("schema.sql");
-const LATEST_VERSION: i64 = 1;
+const SCHEMA_V2: &str = include_str!("schema_v2.sql");
+const LATEST_VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -60,6 +64,11 @@ pub struct RouterPill {
     pub window_type: String,
     pub used: i64,
     pub limit: i64,
+    /// Account label, e.g. "Groq Free".
+    pub account: String,
+    pub model_id: String,
+    /// How many enabled models are currently in a 429 cooldown.
+    pub cooling: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,7 +120,7 @@ impl Database {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         // A poisoned lock only means another thread panicked mid-query; SQLite state is still valid.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -198,76 +207,6 @@ impl Database {
             return Err(DbError::Invalid(format!("unknown workspace: {id}")));
         }
         Ok(())
-    }
-
-    // -------------------------------------------------------------- providers
-    /// Seeds only providers that need no API key, so the router pill works on first launch.
-    /// Limits are editable starting points: free-tier quotas change, and Slice 2 adds
-    /// header-driven refresh plus the remaining free providers.
-    pub fn seed_default_providers(&self) -> DbResult<()> {
-        let mut c = self.lock();
-        let existing: i64 = c.query_row("SELECT count(*) FROM provider_accounts", [], |r| r.get(0))?;
-        if existing > 0 {
-            return Ok(());
-        }
-        let now = now_secs();
-        let tx = c.transaction()?;
-        let gemini = uuid::Uuid::new_v4().to_string();
-        let ollama = uuid::Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO provider_accounts (id, kind, label, tier, keyring_key, created_at)
-             VALUES (?1, 'gemini', 'Gemini Free', 'free', 'provider:gemini-free', ?2)",
-            params![gemini, now],
-        )?;
-        tx.execute(
-            "INSERT INTO provider_accounts (id, kind, label, tier, base_url, created_at)
-             VALUES (?1, 'ollama', 'Local Ollama', 'local', 'http://localhost:11434', ?2)",
-            params![ollama, now],
-        )?;
-        tx.execute(
-            "INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count,
-                                       capabilities_json, roles_json, priority)
-             VALUES (?1, ?2, 'gemini-2.5-flash', 'Gemini 2.5 Flash', 'rpd', 250,
-                     '{\"tools\":true,\"vision\":true,\"context\":1000000}', '[\"fast\",\"coding\"]', 10)",
-            params![uuid::Uuid::new_v4().to_string(), gemini],
-        )?;
-        tx.execute(
-            "INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count,
-                                       capabilities_json, roles_json, priority)
-             VALUES (?1, ?2, 'auto-local', 'Local model', 'unlimited', 0,
-                     '{\"tools\":true,\"vision\":false,\"context\":32000}', '[\"fast\"]', 50)",
-            params![uuid::Uuid::new_v4().to_string(), ollama],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Best currently-usable model for the top-bar pill (full Auto-Router logic lands in Slice 2).
-    pub fn router_pill(&self) -> DbResult<Option<RouterPill>> {
-        let c = self.lock();
-        let now = now_secs();
-        let pill = c
-            .query_row(
-                "SELECT q.display_name, a.tier, q.window_type, q.used_count, q.limit_count
-                 FROM model_quotas q JOIN provider_accounts a ON a.id = q.account_id
-                 WHERE a.enabled = 1
-                   AND (q.cooldown_until IS NULL OR q.cooldown_until <= ?1)
-                   AND (q.window_type = 'unlimited'
-                        OR q.used_count * 100 < q.limit_count * q.safety_cap_pct)
-                 ORDER BY q.priority ASC LIMIT 1",
-                [now],
-                |r| {
-                    Ok(RouterPill {
-                        label: r.get(0)?,
-                        tier: r.get(1)?,
-                        window_type: r.get(2)?,
-                        used: r.get(3)?,
-                        limit: r.get(4)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(pill)
     }
 
     // -------------------------------------------------------------- memory (FTS5)
@@ -418,7 +357,13 @@ fn migrate(conn: &mut Connection) -> DbResult<()> {
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
     }
-    debug_assert_eq!(LATEST_VERSION, 1);
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+    debug_assert_eq!(LATEST_VERSION, 2);
     Ok(())
 }
 
@@ -437,7 +382,30 @@ mod tests {
         let info = db().info().unwrap();
         assert!(info.fts5, "bundled SQLite must have FTS5");
         assert!(info.trigram);
-        assert_eq!(info.schema_version, 1);
+        assert_eq!(info.schema_version, 2);
+    }
+
+    #[test]
+    fn slice1_database_upgrades_to_v2_and_keeps_its_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        // Exactly what Slice 1 seeded.
+        conn.execute("INSERT INTO provider_accounts (id, kind, label, tier, keyring_key, created_at) VALUES ('g','gemini','Gemini Free','free','provider:gemini-free',1)", []).unwrap();
+        conn.execute("INSERT INTO provider_accounts (id, kind, label, tier, base_url, created_at) VALUES ('o','ollama','Local Ollama','local','http://localhost:11434',1)", []).unwrap();
+        conn.execute("INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count, capabilities_json, roles_json, priority) VALUES ('m1','g','gemini-2.5-flash','Gemini 2.5 Flash','rpd',250,'{}','[]',10)", []).unwrap();
+        conn.execute("INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count, capabilities_json, roles_json, priority) VALUES ('m2','o','auto-local','Local model','unlimited',0,'{}','[]',50)", []).unwrap();
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.info().unwrap().schema_version, 2);
+        let seeds: Vec<Option<String>> = db.list_accounts().unwrap().into_iter().map(|a| a.seed_id).collect();
+        assert_eq!(seeds, [Some("gemini-free".into()), Some("ollama-local".into())]);
+        assert!(db.list_models().unwrap().is_empty(), "stale unused placeholder models are dropped");
+        // Seeding then fills the same accounts rather than duplicating them.
+        crate::router::seed::seed_defaults(&db).unwrap();
+        assert_eq!(db.list_accounts().unwrap().iter().filter(|a| a.kind == "gemini").count(), 1);
+        assert!(db.find_model("g", "gemini-3.5-flash").unwrap().is_some());
     }
 
     #[test]
@@ -459,24 +427,6 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert_eq!(d.list_workspaces().unwrap().len(), 1);
         assert!(d.add_workspace("/definitely/not/here").is_err());
-    }
-
-    #[test]
-    fn seed_then_pill() {
-        let d = db();
-        assert!(d.router_pill().unwrap().is_none());
-        d.seed_default_providers().unwrap();
-        d.seed_default_providers().unwrap(); // no duplicates
-        let p = d.router_pill().unwrap().unwrap();
-        assert_eq!((p.label.as_str(), p.limit, p.window_type.as_str()), ("Gemini 2.5 Flash", 250, "rpd"));
-    }
-
-    #[test]
-    fn pill_skips_cooldown_and_exhausted_models() {
-        let d = db();
-        d.seed_default_providers().unwrap();
-        d.lock().execute("UPDATE model_quotas SET used_count = 240 WHERE model_id = 'gemini-2.5-flash'", []).unwrap();
-        assert_eq!(d.router_pill().unwrap().unwrap().label, "Local model"); // 240/250 > 90% cap
     }
 
     #[test]

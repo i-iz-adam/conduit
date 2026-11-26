@@ -1,5 +1,7 @@
 import { useActiveWorkspace, useApp } from "../stores/app";
 import { VIEW_BY_ID, type ViewId } from "./registry";
+import { SettingsView } from "./SettingsView";
+import { WorkbenchView } from "./WorkbenchView";
 
 function Row({ k, v, ok }: { k: string; v: string; ok?: boolean }) {
   return (
@@ -18,7 +20,7 @@ function SystemCard() {
   if (!info) return null;
   return (
     <div className="w-[460px] max-w-full rounded-xl border bg-slatecard p-4 text-xs shadow-xl shadow-black/40">
-      <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-slate-500">Slice 1 • System check</div>
+      <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-slate-500">System check</div>
       <Row k="Conduit" v={`v${info.version}`} />
       <Row k="Profile" v={info.profile} />
       <Row k="SQLite" v={info.db.sqliteVersion} />
@@ -36,7 +38,7 @@ function Placeholder({ id }: { id: ViewId }) {
   const view = VIEW_BY_ID[id];
   const Icon = view.icon;
   return (
-    <div className="workbench-grid flex h-full flex-col items-center justify-center gap-5 p-8">
+    <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-5 p-8">
       <div className="flex flex-col items-center gap-2 text-center">
         <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/15 text-indigo-400">
           <Icon className="h-5 w-5" />
@@ -51,5 +53,9 @@ function Placeholder({ id }: { id: ViewId }) {
 
 export function ViewRouter() {
   const active = useApp((s) => s.activeView);
+  if (active === "settings") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><SettingsView /></main>;
+  if (active === "workbench") {
+    return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><WorkbenchView canvas={<Placeholder id="workbench" />} /></main>;
+  }
   return <main className="min-w-0 flex-1 overflow-auto bg-obsidian"><Placeholder id={active} /></main>;
 }

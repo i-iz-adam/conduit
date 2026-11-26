@@ -3,10 +3,21 @@ import { IconRail } from "./components/rail/IconRail";
 import { TopBar } from "./components/shell/TopBar";
 import { ViewRouter } from "./views/ViewRouter";
 import { useApp } from "./stores/app";
+import { Toasts } from "./components/ui/Toasts";
+import { startRouterEvents } from "./stores/router";
+import { startChatEvents } from "./stores/chat";
 
 export default function App() {
   const { init, ready, error } = useApp();
   useEffect(() => { void init(); }, [init]);
+  useEffect(() => {
+    let cleanup: Array<() => void> = [];
+    let cancelled = false;
+    void Promise.all([startRouterEvents(), startChatEvents()]).then((fns) => {
+      if (cancelled) fns.forEach((f) => f()); else cleanup = fns;
+    }).catch(() => undefined);
+    return () => { cancelled = true; cleanup.forEach((f) => f()); };
+  }, []);
 
   if (!ready) {
     return <div className="flex h-full items-center justify-center font-mono text-xs text-slate-500">Starting Conduit…</div>;
@@ -24,6 +35,7 @@ export default function App() {
         <IconRail />
         <ViewRouter />
       </div>
+      <Toasts />
     </div>
   );
 }

@@ -1,15 +1,61 @@
 //! Tauri command handlers. The WebView only ever receives plain data, never secrets.
 
+pub mod chat;
+pub mod providers;
+
+use crate::agent::ToolRegistry;
 use crate::db::{Database, DbError, DbInfo, RouterPill, Workspace};
+use crate::events::EventSink;
+use crate::router::Router;
+use crate::vault::Vault;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::State;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, State};
 
 pub struct AppState {
-    pub db: Database,
+    pub db: Arc<Database>,
     pub profile: String,
     pub data_dir: PathBuf,
+    pub vault: Arc<dyn Vault>,
+    pub router: Arc<Router>,
+    pub tools: ToolRegistry,
+    pub chat: chat::ChatState,
 }
+
+/// Forwards backend events to the WebView.
+pub struct TauriSink(pub tauri::AppHandle);
+
+impl EventSink for TauriSink {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+/// Error type for commands that touch the router, vault or providers: always a plain message.
+#[derive(Debug)]
+pub struct CmdError(pub String);
+
+impl Serialize for CmdError {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+macro_rules! cmd_err_from {
+    ($($t:ty),*) => {$(impl From<$t> for CmdError { fn from(e: $t) -> Self { CmdError(e.to_string()) } })*};
+}
+cmd_err_from!(DbError, crate::router::RouterError, crate::vault::VaultError, crate::router::providers::ProviderError);
+
+impl From<String> for CmdError {
+    fn from(e: String) -> Self { CmdError(e) }
+}
+impl From<&str> for CmdError {
+    fn from(e: &str) -> Self { CmdError(e.to_string()) }
+}
+
+pub type CmdResult<T> = Result<T, CmdError>;
 
 const KEY_ACTIVE_WORKSPACE: &str = "active_workspace_id";
 
@@ -40,7 +86,7 @@ pub fn bootstrap(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Bo
         db: state.db.info()?,
         workspaces,
         active_workspace_id,
-        router_pill: state.db.router_pill()?,
+        router_pill: state.router.pill()?,
     })
 }
 
@@ -56,3 +102,5 @@ pub fn set_active_workspace(state: State<'_, AppState>, id: String) -> Result<()
     state.db.touch_workspace(&id)?;
     state.db.kv_set(KEY_ACTIVE_WORKSPACE, &id)
 }
+
+pub(crate) type Runs = Arc<Mutex<HashMap<String, (String, tauri::async_runtime::JoinHandle<()>)>>>;

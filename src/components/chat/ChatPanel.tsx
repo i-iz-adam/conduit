@@ -1,0 +1,117 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useChat, type ChatItem } from "../../stores/chat";
+import { useRouter } from "../../stores/router";
+import type { AutoMode } from "../../lib/ipc";
+
+const MODES: { id: AutoMode; label: string }[] = [
+  { id: "fast", label: "Fast" },
+  { id: "coding", label: "Coding" },
+  { id: "reasoning", label: "Reasoning" },
+];
+
+function Bubble({ item }: { item: ChatItem }) {
+  const base = "toast-enter rounded-xl p-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words select-text";
+  switch (item.kind) {
+    case "user":
+      return <div className={`${base} border bg-surface text-slate-100`}>{item.text}</div>;
+    case "assistant":
+      return (
+        <div className={`${base} border border-indigo-500/20 bg-indigo-500/10 text-indigo-200`}>
+          {item.text}
+          {item.streaming && <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-indigo-300 align-middle" />}
+          {item.model && (
+            <div className="mt-1.5 font-mono text-[9px] text-indigo-300/60">
+              {item.model}
+              {item.failovers ? ` • after ${item.failovers} failover${item.failovers === 1 ? "" : "s"}` : ""}
+            </div>
+          )}
+        </div>
+      );
+    case "tool":
+      return (
+        <div className="toast-enter rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-xs">
+          <div className="flex items-center gap-2 font-mono text-[11px] text-cyan-300">
+            <span className={`h-1.5 w-1.5 rounded-full ${item.status === "running" ? "animate-pulse bg-amber-400" : item.status === "ok" ? "bg-emerald-400" : "bg-rose-400"}`} />
+            {item.name}
+            <span className="truncate text-cyan-300/60">{item.args}</span>
+          </div>
+          {item.output && <div className="mt-1 select-text whitespace-pre-wrap break-words font-mono text-[11px] text-slate-300">{item.output}</div>}
+        </div>
+      );
+    case "error":
+      return <div className={`${base} border border-rose-500/30 bg-rose-500/10 text-rose-300`}>{item.text}</div>;
+    case "note":
+      return <div className="text-center font-mono text-[10px] text-slate-500">{item.text}</div>;
+  }
+}
+
+export function ChatPanel() {
+  const { items, running, send, cancel, reset } = useChat();
+  const { mode, setMode } = useRouter();
+  const pillExists = useRouter((s) => !!s.state?.pill);
+  const [text, setText] = useState("");
+  const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { endRef.current?.scrollIntoView({ block: "end" }); }, [items]);
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() || running) return;
+    void send(text, mode);
+    setText("");
+  };
+
+  return (
+    <section className="flex min-h-0 w-[27%] min-w-[280px] max-w-[380px] shrink-0 flex-col border-r bg-[#0F1217]">
+      <div className="flex shrink-0 items-center justify-between border-b px-4 py-2.5">
+        <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">Conductor</span>
+        <span className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${running ? "border-amber-500/30 bg-amber-500/15 text-amber-400" : "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"}`}>
+          {running ? "Streaming…" : "Idle"}
+        </span>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5 border-b px-3.5 py-2">
+        {MODES.map((m) => (
+          <button
+            key={m.id}
+            onClick={() => setMode(m.id)}
+            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${mode === m.id ? "border border-indigo-500/30 bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-white"}`}
+          >
+            {m.label}
+          </button>
+        ))}
+        <button onClick={() => void reset()} className="ml-auto text-[10px] text-slate-500 hover:text-slate-200" title="Clear this conversation">Clear</button>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3.5">
+        {items.length === 0 && (
+          <div className="rounded-xl border border-dashed p-3 text-[11px] leading-relaxed text-slate-500">
+            {pillExists
+              ? "Say hi to check streaming end to end. Ask \"what time is it?\" to see a tool call."
+              : "No usable model yet. Open Settings, add a free-tier key (or enable Offline Mock), then come back."}
+          </div>
+        )}
+        {items.map((i) => <Bubble key={i.id} item={i} />)}
+        <div ref={endRef} />
+      </div>
+
+      <form onSubmit={submit} className="flex shrink-0 items-center gap-2 border-t bg-obsidian/80 p-3">
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Message Conductor…"
+          className="flex-1 rounded-xl border bg-slatecard px-3 py-2 text-xs text-slate-100 outline-none placeholder:text-slate-500 focus:border-indigo-500/60"
+        />
+        {running ? (
+          <button type="button" onClick={() => void cancel()} className="rounded-xl bg-rose-500/20 p-2 text-rose-300 transition-colors hover:bg-rose-500 hover:text-white" title="Stop">
+            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+          </button>
+        ) : (
+          <button type="submit" className="rounded-xl bg-indigo-500/20 p-2 text-indigo-300 transition-colors hover:bg-indigo-500 hover:text-white" title="Send">
+            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></svg>
+          </button>
+        )}
+      </form>
+    </section>
+  );
+}
