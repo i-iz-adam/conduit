@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ipc, type ProviderKind, type VaultStatus } from "../lib/ipc";
+import { ipc, type AuditEntry, type PolicyView, type ProviderKind, type ToolTier, type VaultStatus, type VerifyConfigView } from "../lib/ipc";
 import { useRouter } from "../stores/router";
 import { useNow } from "../lib/useNow";
 import { ProviderSection } from "../components/settings/ProviderSection";
@@ -18,6 +18,110 @@ function Toggle({ on, onClick, label }: { on: boolean; onClick: () => void; labe
   );
 }
 
+const TIER_ROWS: { cat: "file_write" | "terminal" | "git"; key: "fileWrite" | "terminal" | "git"; title: string; hint: string }[] = [
+  { cat: "file_write", key: "fileWrite", title: "Workspace File Writes", hint: "write_file and str_replace inside a worktree" },
+  { cat: "terminal", key: "terminal", title: "Terminal Execution (Worktree)", hint: "cargo, pnpm, node, read-only git, and the verification gate" },
+  { cat: "git", key: "git", title: "Git Commits", hint: "commits on conduit/* branches; nothing is ever pushed in this slice" },
+];
+
+function ApprovalTiers() {
+  const [p, setP] = useState<PolicyView | null>(null);
+  useEffect(() => { void ipc.policyGet().then(setP).catch(() => undefined); }, []);
+  const set = (cat: "file_write" | "terminal" | "git", tier: ToolTier) => void ipc.policySet(cat, tier).then(setP).catch(() => undefined);
+  const opts: { t: ToolTier; label: string; on: string }[] = [
+    { t: "auto", label: "Auto-Allow", on: "border-emerald-500/30 bg-emerald-500/20 text-emerald-300" },
+    { t: "card", label: "Approval Card", on: "border-amber-500/30 bg-amber-500/20 text-amber-300" },
+    { t: "deny", label: "Hard Deny", on: "border-rose-500/30 bg-rose-500/20 text-rose-300" },
+  ];
+  return (
+    <div className="rounded-2xl border bg-slatecard p-4">
+      <div className="text-xs font-semibold text-white">Action Approval Tiers</div>
+      <div className="mt-0.5 text-[11px] text-slate-400">Reads inside the workspace always run automatically. Anything that changes something shows an approval card with the exact diff or command first. Edits only ever happen inside a worktree, never your main folder.</div>
+      <div className="mt-3 space-y-2">
+        {TIER_ROWS.map((r) => (
+          <div key={r.cat} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-obsidian p-3">
+            <div>
+              <div className="text-xs font-semibold text-slate-100">{r.title}</div>
+              <div className="font-mono text-[10px] text-slate-500">{r.hint}</div>
+            </div>
+            <div className="flex gap-1.5">
+              {opts.map((o) => (
+                <button key={o.t} onClick={() => set(r.cat, o.t)} className={`rounded-lg border px-2.5 py-1 text-[10px] font-semibold ${p?.[r.key] === o.t ? o.on : "border-transparent text-slate-500 hover:text-slate-200"}`}>{o.label}</button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function VerifySettings() {
+  const [cfg, setCfg] = useState<VerifyConfigView | null>(null);
+  const [retries, setRetries] = useState(3);
+  useEffect(() => { void ipc.verifyGetConfig().then((c) => { setCfg(c); setRetries(c.maxRetries); }).catch(() => undefined); }, []);
+  const save = (n: number) => { setRetries(n); if (cfg) void ipc.verifySetConfig(cfg.configured ? cfg.steps : [], n).then(setCfg).catch(() => undefined); };
+  return (
+    <div className="rounded-2xl border bg-slatecard p-4">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <div className="text-xs font-semibold text-white">Verification Gate</div>
+          <div className="mt-0.5 text-[11px] text-slate-400">Commands are argv lists run without a shell. {cfg && !cfg.configured ? "Auto-detected from the project layout." : "Custom steps saved for this workspace."}</div>
+        </div>
+        <label className="flex items-center gap-2 font-mono text-[10px] text-slate-400">
+          agent retries
+          <select value={retries} onChange={(e) => save(Number(e.target.value))} className="rounded-lg border bg-obsidian px-2 py-1 text-[11px] text-slate-200">
+            {[0, 1, 2, 3, 4, 5, 8, 10].map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="mt-3 space-y-1.5">
+        {cfg === null && <div className="font-mono text-[11px] text-slate-500">Open a workspace to see its steps.</div>}
+        {cfg?.steps.map((s) => (
+          <div key={s.id} className="flex items-center gap-2 rounded-lg border bg-obsidian px-2.5 py-1.5 font-mono text-[11px]">
+            <span className="text-cyan-300">$ {s.argv.join(" ")}</span>
+            <span className="text-slate-600">({s.cwd})</span>
+            {s.buildOnly && <span className="ml-auto rounded border px-1.5 text-[9px] uppercase text-slate-400">on request</span>}
+          </div>
+        ))}
+        {cfg && cfg.steps.length === 0 && <div className="font-mono text-[11px] text-slate-500">No Cargo.toml or package.json typecheck script found, so there is nothing to verify yet.</div>}
+      </div>
+    </div>
+  );
+}
+
+const AUDIT_CHIP: Record<string, string> = {
+  ALLOWED: "border-emerald-500/30 bg-emerald-500/15 text-emerald-300",
+  APPROVED: "border-indigo-500/30 bg-indigo-500/15 text-indigo-300",
+  DENIED: "border-rose-500/30 bg-rose-500/15 text-rose-300",
+  FAILOVER: "border-amber-500/30 bg-amber-500/15 text-amber-300",
+};
+
+function AuditLog() {
+  const [rows, setRows] = useState<AuditEntry[]>([]);
+  const load = () => void ipc.auditRecent(60).then(setRows).catch(() => undefined);
+  useEffect(load, []);
+  return (
+    <div className="rounded-2xl border bg-slatecard p-4">
+      <div className="mb-2 flex items-center justify-between">
+        <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">Audit log</div>
+        <button onClick={load} className="text-[10px] text-slate-500 hover:text-slate-200">Refresh</button>
+      </div>
+      <div className="max-h-72 space-y-1 overflow-y-auto">
+        {rows.length === 0 && <div className="font-mono text-[11px] text-slate-500">No decisions recorded yet.</div>}
+        {rows.map((a) => (
+          <div key={a.id} className="flex items-center gap-2 font-mono text-[10px]">
+            <span className="shrink-0 text-slate-600">{new Date(a.ts * 1000).toLocaleTimeString()}</span>
+            <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] ${AUDIT_CHIP[a.status] ?? "text-slate-300"}`}>{a.status}</span>
+            <span className="shrink-0 text-slate-500">{a.actor}</span>
+            <span className="truncate text-slate-300" title={a.action}>{a.action}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function Security() {
   const [v, setV] = useState<VaultStatus | null>(null);
   useEffect(() => { void ipc.vaultStatus().then(setV).catch(() => setV({ backend: "unknown", ok: false, message: "Could not reach the vault" })); }, []);
@@ -33,9 +137,9 @@ function Security() {
         </div>
         <span className={`rounded-full border px-2.5 py-1 font-mono text-[10px] ${ok ? "border-emerald-500/30 bg-emerald-500/20 text-emerald-300" : "border-rose-500/30 bg-rose-500/20 text-rose-300"}`}>{v === null ? "…" : ok ? "Sealed" : "Error"}</span>
       </div>
-      <div className="rounded-2xl border bg-slatecard p-4 text-[11px] leading-relaxed text-slate-400">
-        Action approval tiers and outbound secret redaction arrive with the tool and connector slices. For now, keys are the only secrets, and they are write-only from the UI.
-      </div>
+      <ApprovalTiers />
+      <VerifySettings />
+      <AuditLog />
     </div>
   );
 }

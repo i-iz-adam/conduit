@@ -2,6 +2,7 @@ import { Play } from "lucide-react";
 import { useApp } from "../../stores/app";
 import { VIEW_BY_ID } from "../../views/registry";
 import { useRouter } from "../../stores/router";
+import { useWorktrees } from "../../stores/worktrees";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 import { WindowControls } from "./WindowControls";
 
@@ -11,8 +12,10 @@ export function TopBar() {
   const profile = useApp((s) => s.info?.profile ?? "default");
   const setView = useApp((s) => s.setView);
   const simulate429 = useRouter((s) => s.simulate429);
-  // Only the Settings action is live in Slice 2; the other views' actions arrive with their slices.
-  const onAction = view.id === "settings" ? () => void simulate429() : undefined;
+  // Live actions: Settings (simulate 429) and Director (run verification). Others arrive with their slices.
+  const runVerify = useWorktrees((s) => s.runVerify);
+  const canVerify = useWorktrees((s) => !!s.selectedId && !s.verifying);
+  const onAction = view.id === "settings" ? () => void simulate429() : view.id === "director" && canVerify ? () => void runVerify(false) : undefined;
 
   const pillText = pill
     ? `Auto: ${pill.label} (${pill.tier === "free" ? "Free" : pill.tier === "local" ? "Local" : pill.tier})` +
@@ -48,7 +51,7 @@ export function TopBar() {
         <button
           disabled={!onAction}
           onClick={onAction}
-          title={onAction ? "Cool the active model down like a real 429 and watch failover" : "Wired up in a later slice"}
+          title={view.id === "director" ? (onAction ? "Run the verification gate in the selected worktree" : "Select a worktree first") : onAction ? "Cool the active model down like a real 429 and watch failover" : "Wired up in a later slice"}
           className={`flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/20 ${onAction ? "hover:bg-indigo-400" : "opacity-60"}`}
         >
           <Play className="h-3.5 w-3.5 fill-current" />

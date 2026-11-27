@@ -2,6 +2,10 @@ import { useEffect } from "react";
 import { IconRail } from "./components/rail/IconRail";
 import { TopBar } from "./components/shell/TopBar";
 import { ViewRouter } from "./views/ViewRouter";
+import { startTerminalEvents } from "./stores/terminal";
+import { startApprovalEvents } from "./stores/approvals";
+import { startWorktreeEvents } from "./stores/worktrees";
+import { ApprovalDock } from "./components/approvals/ApprovalDock";
 import { useApp } from "./stores/app";
 import { Toasts } from "./components/ui/Toasts";
 import { startRouterEvents } from "./stores/router";
@@ -13,7 +17,7 @@ export default function App() {
   useEffect(() => {
     let cleanup: Array<() => void> = [];
     let cancelled = false;
-    void Promise.all([startRouterEvents(), startChatEvents()]).then((fns) => {
+    void Promise.all([startRouterEvents(), startChatEvents(), startTerminalEvents(), startApprovalEvents(), startWorktreeEvents()]).then((fns) => {
       if (cancelled) fns.forEach((f) => f()); else cleanup = fns;
     }).catch(() => undefined);
     return () => { cancelled = true; cleanup.forEach((f) => f()); };
@@ -35,6 +39,7 @@ export default function App() {
         <IconRail />
         <ViewRouter />
       </div>
+      <ApprovalDock />
       <Toasts />
     </div>
   );

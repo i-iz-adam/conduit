@@ -1,11 +1,27 @@
-//! Built-in tools. Slice 2 ships one harmless read-only tool so the loop is demonstrable;
-//! Slice 3 registers the scoped file / git / PTY tools here.
+//! Built-in tools. `current_time` is the Slice 2 demo tool; Slice 3 adds the scoped file, process,
+//! verification and git tools.
 
+use super::exec_tools::{RunCommand, RunVerify};
+use super::fs_tools::{ListDir, ReadFile, StrReplace, WriteFile};
+use super::git_tools::{GitCommit, GitDiff, GitStatus};
 use super::{Tool, ToolContext, ToolError, ToolRegistry};
+use crate::db::Database;
+use crate::events::EventSink;
+use crate::exec::ExecService;
 use crate::router::types::ToolSpec;
+use crate::verify::VerifyGate;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+/// Everything the Slice 3 tools need from the app.
+#[derive(Clone)]
+pub struct ToolDeps {
+    pub db: Arc<Database>,
+    pub exec: Arc<ExecService>,
+    pub gate: Arc<VerifyGate>,
+    pub sink: Arc<dyn EventSink>,
+}
 
 pub struct CurrentTime;
 
@@ -36,9 +52,25 @@ impl Tool for CurrentTime {
     }
 }
 
+/// The Slice 2 registry: only the harmless demo tool (kept for tests that need no workspace).
 pub fn default_registry() -> ToolRegistry {
     let mut r = ToolRegistry::new();
     r.register(Arc::new(CurrentTime));
+    r
+}
+
+/// The full registry: demo tool plus scoped file, process, verification and git tools.
+pub fn registry_with(deps: ToolDeps) -> ToolRegistry {
+    let mut r = default_registry();
+    r.register(Arc::new(ReadFile));
+    r.register(Arc::new(ListDir));
+    r.register(Arc::new(WriteFile));
+    r.register(Arc::new(StrReplace));
+    r.register(Arc::new(RunCommand { exec: deps.exec.clone() }));
+    r.register(Arc::new(RunVerify { db: deps.db.clone(), exec: deps.exec.clone(), gate: deps.gate.clone(), sink: deps.sink.clone() }));
+    r.register(Arc::new(GitStatus));
+    r.register(Arc::new(GitDiff));
+    r.register(Arc::new(GitCommit));
     r
 }
 

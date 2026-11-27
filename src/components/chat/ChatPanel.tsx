@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useChat, type ChatItem } from "../../stores/chat";
 import { useRouter } from "../../stores/router";
 import type { AutoMode } from "../../lib/ipc";
+import { useWorktrees } from "../../stores/worktrees";
+import { useApp, useActiveWorkspace } from "../../stores/app";
 
 const MODES: { id: AutoMode; label: string }[] = [
   { id: "fast", label: "Fast" },
@@ -34,6 +36,14 @@ function Bubble({ item }: { item: ChatItem }) {
             <span className={`h-1.5 w-1.5 rounded-full ${item.status === "running" ? "animate-pulse bg-amber-400" : item.status === "ok" ? "bg-emerald-400" : "bg-rose-400"}`} />
             {item.name}
             <span className="truncate text-cyan-300/60">{item.args}</span>
+            {item.approval && (
+              <span className={`ml-auto shrink-0 rounded border px-1.5 py-0.5 text-[9px] uppercase ${
+                item.approval === "waiting" ? "animate-pulse border-amber-500/30 bg-amber-500/15 text-amber-300"
+                : item.approval === "approved" ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                : "border-rose-500/30 bg-rose-500/15 text-rose-300"}`}>
+                {item.approval === "waiting" ? "awaiting approval" : item.approval}
+              </span>
+            )}
           </div>
           {item.output && <div className="mt-1 select-text whitespace-pre-wrap break-words font-mono text-[11px] text-slate-300">{item.output}</div>}
         </div>
@@ -43,6 +53,27 @@ function Bubble({ item }: { item: ChatItem }) {
     case "note":
       return <div className="text-center font-mono text-[10px] text-slate-500">{item.text}</div>;
   }
+}
+
+/** Shows what the agent may touch: a worktree (can edit, behind approvals) or the main folder (read-only). */
+function ScopeChip() {
+  const ws = useActiveWorkspace();
+  const setView = useApp((s) => s.setView);
+  const { worktrees, refresh } = useWorktrees();
+  const running = useChat((s) => s.running);
+  useEffect(() => { if (ws) void refresh(); }, [ws?.id, running, refresh]);
+  if (!ws) return null;
+  const active = worktrees.find((w) => w.active);
+  return (
+    <button
+      onClick={() => setView("director")}
+      title={active ? `${active.path}\nClick to manage worktrees` : "Select a worktree in the Director view to let the agent make changes"}
+      className={`flex w-full items-center gap-2 border-b px-4 py-1.5 text-left font-mono text-[10px] ${active ? "bg-emerald-500/5 text-emerald-300 hover:bg-emerald-500/10" : "bg-slatecard/60 text-slate-400 hover:bg-surface"}`}
+    >
+      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? "bg-emerald-400" : "bg-slate-500"}`} />
+      <span className="truncate">{active ? `worktree ${active.branch}` : "main folder · read-only"}</span>
+    </button>
+  );
 }
 
 export function ChatPanel() {
@@ -69,6 +100,8 @@ export function ChatPanel() {
           {running ? "Streaming…" : "Idle"}
         </span>
       </div>
+
+      <ScopeChip />
 
       <div className="flex shrink-0 items-center gap-1.5 border-b px-3.5 py-2">
         {MODES.map((m) => (

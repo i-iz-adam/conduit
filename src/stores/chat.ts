@@ -6,7 +6,7 @@ import { useToasts } from "./toasts";
 export type ChatItem =
   | { id: number; kind: "user"; text: string }
   | { id: number; kind: "assistant"; text: string; streaming: boolean; model?: string; failovers?: number }
-  | { id: number; kind: "tool"; callId: string; name: string; args: string; status: "running" | "ok" | "error"; output?: string }
+  | { id: number; kind: "tool"; callId: string; name: string; args: string; status: "running" | "ok" | "error"; output?: string; approval?: "waiting" | "approved" | "denied" | "blocked" }
   | { id: number; kind: "error"; text: string }
   | { id: number; kind: "note"; text: string };
 
@@ -91,6 +91,14 @@ export const useChat = create<ChatStore>((set, get) => ({
           if (i >= 0) {
             const t = items[i];
             if (t.kind === "tool") items[i] = { ...t, status: ev.ok ? "ok" : "error", output: ev.output };
+          }
+          return { items };
+        }
+        case "approval": {
+          const i = items.findIndex((x) => x.kind === "tool" && x.callId === ev.call_id);
+          if (i >= 0) {
+            const t = items[i];
+            if (t.kind === "tool") items[i] = { ...t, approval: ev.state };
           }
           return { items };
         }

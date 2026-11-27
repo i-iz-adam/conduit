@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod providers;
+pub mod worktree;
 
 use crate::agent::ToolRegistry;
 use crate::db::{Database, DbError, DbInfo, RouterPill, Workspace};
@@ -22,6 +23,10 @@ pub struct AppState {
     pub router: Arc<Router>,
     pub tools: ToolRegistry,
     pub chat: chat::ChatState,
+    pub events: Arc<dyn EventSink>,
+    pub exec: Arc<crate::exec::ExecService>,
+    pub approvals: Arc<crate::agent::approval::ApprovalHub>,
+    pub gate: Arc<crate::verify::VerifyGate>,
 }
 
 /// Forwards backend events to the WebView.

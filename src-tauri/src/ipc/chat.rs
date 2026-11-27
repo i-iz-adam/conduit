@@ -1,6 +1,7 @@
 //! Minimal chat: one agent run per user message, streamed to the UI as `chat:event`.
 
 use super::{AppState, CmdResult, Runs};
+use crate::agent::approval::{Approver, AuditSink, PolicySource};
 use crate::agent::{run_agent, AgentConfig, AgentEvent, ToolContext};
 use crate::router::select::AutoMode;
 use crate::router::types::{ChatMessage, Role};
@@ -17,13 +18,25 @@ pub struct ChatState {
     pub runs: Runs,
 }
 
-fn system_prompt(workspace: Option<&str>) -> String {
+fn system_prompt(workspace: Option<&str>, worktree: Option<(&str, &str)>) -> String {
     let mut s = String::from(
         "You are Conduit, the assistant inside a local-first AI workstation. Be concise and concrete. \
          Use the provided tools when they help; never invent tool results.",
     );
     if let Some(root) = workspace {
         s.push_str(&format!(" The active workspace folder is {root}."));
+    }
+    match worktree {
+        Some((path, branch)) => s.push_str(&format!(
+            " You are working in the git worktree {path} on branch {branch}; every file and command tool is confined to it. \
+             Paths are relative to that folder with forward slashes. Edits, commands and commits are shown to the user for approval before they run; \
+             if one is denied, do not retry it. After changing code, call run_verify and fix reported errors (retries are limited). \
+             Command arguments are an argv array: there is no shell, so no &&, pipes or redirects."
+        )),
+        None => s.push_str(
+            " No worktree is selected, so you can read and search files but cannot change anything: \
+             the user's main working tree is never modified. To make changes, ask the user to create or select a worktree in the Director view.",
+        ),
     }
     s
 }
@@ -60,7 +73,19 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
         .db
         .kv_get("active_workspace_id")?
         .and_then(|id| state.db.list_workspaces().ok()?.into_iter().find(|w| w.id == id));
-    let ctx = ToolContext { workspace_id: workspace.as_ref().map(|w| w.id.clone()), root: workspace.as_ref().map(|w| w.root_path.clone().into()) };
+    // Scope the run: a selected worktree (writes allowed, behind approvals) or the workspace folder (read-only).
+    let wt_row = workspace.as_ref().and_then(|w| super::worktree::active_worktree(&state.db, &w.id));
+    let ctx = ToolContext {
+        workspace_id: workspace.as_ref().map(|w| w.id.clone()),
+        root: wt_row.as_ref().map(|r| r.path.clone().into()).or_else(|| workspace.as_ref().map(|w| w.root_path.clone().into())),
+        worktree: wt_row.as_ref().map(super::worktree::ctx_for),
+        run_id: Some(run_id.clone()),
+    };
+    // Every new user message starts with a fresh verification retry budget.
+    if let Some(root) = &ctx.root {
+        state.gate.reset(root);
+    }
+    let wt_prompt = wt_row.as_ref().map(|r| (r.path.clone(), r.branch.clone()));
 
     let mut history = {
         let mut sessions = state.chat.sessions.lock().unwrap();
@@ -69,9 +94,10 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
         trim_history(h);
         h.clone()
     };
-    history.insert(0, ChatMessage::system(system_prompt(workspace.as_ref().map(|w| w.root_path.as_str()))));
+    history.insert(0, ChatMessage::system(system_prompt(workspace.as_ref().map(|w| w.root_path.as_str()), wt_prompt.as_ref().map(|(p, b)| (p.as_str(), b.as_str())))));
 
     let (router, tools, sessions, runs) = (state.router.clone(), state.tools.clone(), state.chat.sessions.clone(), state.chat.runs.clone());
+    let (approver, policy, audit): (Arc<dyn Approver>, Arc<dyn PolicySource>, Arc<dyn AuditSink>) = (state.approvals.clone(), state.db.clone(), state.db.clone());
     let (rid, sid) = (run_id.clone(), session_id.clone());
     // Sync commands run on the main thread, which has no Tokio reactor: use Tauri's runtime handle.
     let handle = tauri::async_runtime::spawn(async move {
@@ -80,7 +106,7 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
         let emit = move |ev: AgentEvent| {
             let _ = emit_app.emit("chat:event", json!({"runId": r2, "sessionId": s2, "event": ev}));
         };
-        let cfg = AgentConfig { mode, ..Default::default() };
+        let cfg = AgentConfig { mode, approver: Some(approver), policy: Some(policy), audit: Some(audit), ..Default::default() };
         if let Ok(out) = run_agent(router.as_ref(), &tools, &cfg, history, &ctx, &emit).await {
             // Persist the transcript without the system prompt.
             let mut msgs = out.messages;

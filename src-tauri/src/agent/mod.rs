@@ -1,10 +1,16 @@
 //! The agent loop: LLM -> tool calls -> execute -> feed results back -> repeat, capped at 25 turns.
-//! `Tool` is the extension point Slice 3 plugs file/git/PTY tools into.
+//! `Tool` is the extension point; Slice 3 plugs the scoped file / git / process tools into it and routes
+//! every `ToolRisk::Write` call through validation, the policy tier, an approval card and the audit log.
 
+pub mod approval;
+pub mod exec_tools;
+pub mod fs_tools;
+pub mod git_tools;
 pub mod tools;
 
 use crate::router::select::{AutoMode, Needs};
 use crate::router::types::*;
+use approval::{ApprovalRequest, Approver, AuditSink, Decision, PolicySource, Tier, ToolCategory};
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -29,15 +35,35 @@ pub struct ToolError(pub String);
 pub enum ToolRisk {
     /// Runs without asking (read-only).
     Read,
-    /// Needs an approval card (Slice 3+: writes, shell, git push).
+    /// Goes through the approval flow (writes, processes, git commits).
     Write,
+}
+
+/// The worktree an agent run is confined to. Present only for runs allowed to change things.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeCtx {
+    pub id: String,
+    pub branch: String,
+    pub base_sha: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub workspace_id: Option<String>,
-    /// Workspace (or worktree) root a tool must stay inside.
+    /// Workspace root (read-only runs) or worktree root (runs that may write). Tools stay inside it.
     pub root: Option<PathBuf>,
+    /// `Some` only when `root` is a Conduit worktree. Write, process and commit tools refuse without it,
+    /// so nothing can ever modify the user's main working tree.
+    pub worktree: Option<WorktreeCtx>,
+    pub run_id: Option<String>,
+}
+
+/// What a Write tool tells the loop before it runs: a one-line summary for the audit log and the card,
+/// plus structured detail (diff, argv, ...) for the card to render.
+#[derive(Debug, Clone, Default)]
+pub struct Preview {
+    pub summary: String,
+    pub detail: Value,
 }
 
 #[async_trait]
@@ -45,6 +71,17 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     fn risk(&self) -> ToolRisk {
         ToolRisk::Read
+    }
+    fn category(&self) -> ToolCategory {
+        match self.risk() {
+            ToolRisk::Read => ToolCategory::Read,
+            ToolRisk::Write => ToolCategory::FileWrite,
+        }
+    }
+    /// Validates the arguments and describes the action WITHOUT performing it. An error here is returned
+    /// to the model directly; the person is never asked to approve something that cannot work.
+    fn prepare(&self, _args: &Value, _ctx: &ToolContext) -> Result<Preview, ToolError> {
+        Ok(Preview::default())
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError>;
 }
@@ -94,6 +131,8 @@ pub enum AgentEvent {
     Model { model: String, failovers: u32 },
     ToolCall { id: String, name: String, arguments: Value },
     ToolResult { id: String, name: String, ok: bool, output: String },
+    /// Approval state of a tool call: waiting | approved | denied | blocked.
+    Approval { call_id: String, state: String },
     Done { turns: usize, stop: StopReason },
     Error { message: String },
 }
@@ -109,11 +148,16 @@ pub struct AgentConfig {
     pub mode: AutoMode,
     pub max_turns: usize,
     pub max_tokens: Option<u32>,
+    /// Who answers approval cards. `None` means every Write tool call is refused (safe default).
+    pub approver: Option<Arc<dyn Approver>>,
+    /// Tier per tool category. `None` means Card for everything that is not a read.
+    pub policy: Option<Arc<dyn PolicySource>>,
+    pub audit: Option<Arc<dyn AuditSink>>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { mode: AutoMode::Fast, max_turns: MAX_TURNS, max_tokens: None }
+        Self { mode: AutoMode::Fast, max_turns: MAX_TURNS, max_tokens: None, approver: None, policy: None, audit: None }
     }
 }
 
@@ -133,6 +177,78 @@ fn cap_output(s: String) -> String {
     }
     let head: String = s.chars().take(TOOL_OUTPUT_CAP).collect();
     format!("{head}\n[output truncated at {TOOL_OUTPUT_CAP} characters]")
+}
+
+
+fn short_args(v: &Value) -> String {
+    let s = v.to_string();
+    if s.chars().count() > 120 { format!("{}…", s.chars().take(120).collect::<String>()) } else { s }
+}
+
+/// One tool call: validate -> policy tier -> (approval card) -> execute, auditing every decision.
+async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx: &ToolContext, emit: &(dyn Fn(AgentEvent) + Send + Sync)) -> (bool, String) {
+    let name = call.name.as_str();
+    let audit = |action: &str, status: &str| {
+        if let Some(a) = &cfg.audit {
+            a.record(ctx.workspace_id.as_deref(), &format!("agent:{name}"), action, status);
+        }
+    };
+    let state = |s: &str| emit(AgentEvent::Approval { call_id: call.id.clone(), state: s.to_string() });
+
+    let prep = match t.prepare(&call.arguments, ctx) {
+        Ok(p) => p,
+        Err(e) => {
+            audit(&format!("{name}: {e}"), "DENIED");
+            return (false, format!("error: {e}"));
+        }
+    };
+    let action = if prep.summary.is_empty() { format!("{name} {}", short_args(&call.arguments)) } else { format!("{name}: {}", prep.summary) };
+    let category = t.category();
+    let tier = if t.risk() == ToolRisk::Read { Tier::Auto } else { cfg.policy.as_ref().map(|p| p.tier(category)).unwrap_or(Tier::Card) };
+
+    match tier {
+        Tier::Auto => audit(&action, "ALLOWED"),
+        Tier::Deny => {
+            audit(&action, "DENIED");
+            state("blocked");
+            return (false, "denied: this kind of action is set to Hard Deny in Settings > Security & Sandbox. Do not retry; tell the user what you wanted to do and why.".into());
+        }
+        Tier::Card => {
+            let Some(approver) = &cfg.approver else {
+                audit(&action, "DENIED");
+                state("blocked");
+                return (false, "denied: approval is not available in this context, so write actions cannot run.".into());
+            };
+            state("waiting");
+            let req = ApprovalRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                run_id: ctx.run_id.clone(),
+                tool: name.to_string(),
+                category,
+                summary: prep.summary.clone(),
+                detail: prep.detail.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+                root: ctx.root.as_ref().map(|r| crate::scope::display_path(r)),
+                created_at: crate::db::now_secs(),
+            };
+            match approver.request(req).await {
+                Decision::Approved => {
+                    audit(&action, "APPROVED");
+                    state("approved");
+                }
+                Decision::Denied(reason) => {
+                    audit(&action, "DENIED");
+                    state("denied");
+                    let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    return (false, format!("denied by the user{why}. Do not retry the same action; ask what they would like instead."));
+                }
+            }
+        }
+    }
+    match t.execute(call.arguments.clone(), ctx).await {
+        Ok(o) => (true, o),
+        Err(e) => (false, format!("error: {e}")),
+    }
 }
 
 pub async fn run_agent(
@@ -172,12 +288,7 @@ pub async fn run_agent(
             emit(AgentEvent::ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
             let (ok, output) = match tools.get(&call.name) {
                 None => (false, format!("unknown tool `{}`; available: {}", call.name, specs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))),
-                // Slice 3 will route ToolRisk::Write through an approval card here; Slice 2 has only read tools.
-                Some(t) if t.risk() == ToolRisk::Write => (false, "this tool needs approval, which is not wired up yet".to_string()),
-                Some(t) => match t.execute(call.arguments.clone(), ctx).await {
-                    Ok(o) => (true, o),
-                    Err(e) => (false, format!("error: {e}")),
-                },
+                Some(t) => execute_call(t, call, cfg, ctx, emit).await,
             };
             let output = cap_output(output);
             emit(AgentEvent::ToolResult { id: call.id.clone(), name: call.name.clone(), ok, output: output.clone() });
@@ -312,5 +423,117 @@ mod tests {
         run_agent(&SingleProviderBackend(mock), &ToolRegistry::new(), &AgentConfig::default(), vec![ChatMessage::user("x")], &ToolContext::default(), &emit).await.unwrap();
         let text: String = log.lock().unwrap().iter().filter_map(|e| if let AgentEvent::Delta { text } = e { Some(text.as_str()) } else { None }).collect();
         assert_eq!(text, "hello world");
+    }
+
+    // ---- approval-gated execution ------------------------------------------------------------
+
+    use approval::{FixedApprover, MemoryAudit, StaticPolicy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A write tool that counts how often it really ran and can reject arguments in `prepare`.
+    struct Writer {
+        runs: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl Tool for Writer {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "write_thing".into(), description: "w".into(), parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}) }
+        }
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::Write
+        }
+        fn prepare(&self, args: &Value, _ctx: &ToolContext) -> Result<Preview, ToolError> {
+            match args["path"].as_str() {
+                Some(p) if p.contains("..") => Err(ToolError("path escapes the worktree".into())),
+                Some(p) => Ok(Preview { summary: format!("write {p}"), detail: json!({"kind": "file", "path": p}) }),
+                None => Err(ToolError("missing `path`".into())),
+            }
+        }
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<String, ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok("written".into())
+        }
+    }
+
+    struct Rig {
+        runs: Arc<AtomicUsize>,
+        audit: Arc<MemoryAudit>,
+        events: Arc<Mutex<Vec<AgentEvent>>>,
+        results: Vec<(bool, String)>,
+    }
+
+    async fn drive(path: &str, policy: Option<approval::Tier>, approver: Option<Decision>) -> Rig {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(Writer { runs: runs.clone() }));
+        reg.register(Arc::new(Echo));
+        let mock = Arc::new(MockProvider::scripted(vec![
+            MockStep::Calls("".into(), vec![("write_thing".into(), json!({"path": path})), ("echo".into(), json!({"text": "hi"}))]),
+            MockStep::Text("done".into()),
+        ]));
+        let audit = Arc::new(MemoryAudit::default());
+        let cfg = AgentConfig {
+            approver: approver.map(|d| Arc::new(FixedApprover(d)) as Arc<dyn Approver>),
+            policy: policy.map(|t| Arc::new(StaticPolicy(t)) as Arc<dyn PolicySource>),
+            audit: Some(audit.clone()),
+            ..Default::default()
+        };
+        let (events, emit) = collect();
+        run_agent(&SingleProviderBackend(mock), &reg, &cfg, vec![ChatMessage::user("go")], &ToolContext::default(), &emit).await.unwrap();
+        let results = events.lock().unwrap().iter().filter_map(|e| if let AgentEvent::ToolResult { ok, output, .. } = e { Some((*ok, output.clone())) } else { None }).collect();
+        Rig { runs, audit, events, results }
+    }
+
+    fn approval_states(r: &Rig) -> Vec<String> {
+        r.events.lock().unwrap().iter().filter_map(|e| if let AgentEvent::Approval { state, .. } = e { Some(state.clone()) } else { None }).collect()
+    }
+
+    #[tokio::test]
+    async fn approved_write_runs_and_is_audited() {
+        let r = drive("a.txt", Some(Tier::Card), Some(Decision::Approved)).await;
+        assert_eq!(r.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(r.results[0], (true, "written".into()));
+        assert_eq!(r.audit.statuses(), ["APPROVED", "ALLOWED"], "the write was approved, the read auto-allowed, both logged");
+        assert_eq!(approval_states(&r), ["waiting", "approved"]);
+    }
+
+    #[tokio::test]
+    async fn denied_write_never_executes_and_tells_the_model_not_to_retry() {
+        let r = drive("a.txt", Some(Tier::Card), Some(Decision::Denied(Some("not now".into())))).await;
+        assert_eq!(r.runs.load(Ordering::SeqCst), 0, "a denied tool must not run");
+        assert!(!r.results[0].0 && r.results[0].1.contains("denied by the user") && r.results[0].1.contains("not now") && r.results[0].1.contains("Do not retry"));
+        assert!(r.results[1].0, "the read in the same turn still ran");
+        assert_eq!(r.audit.statuses(), ["DENIED", "ALLOWED"]);
+        assert_eq!(approval_states(&r), ["waiting", "denied"]);
+    }
+
+    #[tokio::test]
+    async fn no_approver_means_no_writes() {
+        let r = drive("a.txt", None, None).await; // default policy = Card, nobody to ask
+        assert_eq!(r.runs.load(Ordering::SeqCst), 0);
+        assert!(r.results[0].1.contains("approval is not available"));
+        assert_eq!(r.audit.statuses()[0], "DENIED");
+    }
+
+    #[tokio::test]
+    async fn auto_tier_runs_without_asking_and_deny_tier_blocks_even_with_an_approver() {
+        let auto = drive("a.txt", Some(Tier::Auto), None).await;
+        assert_eq!(auto.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(auto.audit.statuses(), ["ALLOWED", "ALLOWED"]);
+        assert!(approval_states(&auto).is_empty(), "no card for auto-allowed actions");
+
+        let deny = drive("a.txt", Some(Tier::Deny), Some(Decision::Approved)).await;
+        assert_eq!(deny.runs.load(Ordering::SeqCst), 0, "Hard Deny wins over an approver that would say yes");
+        assert!(deny.results[0].1.contains("Hard Deny"));
+        assert_eq!(approval_states(&deny), ["blocked"]);
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_are_rejected_before_any_card_is_shown() {
+        let r = drive("../../etc/passwd", Some(Tier::Card), Some(Decision::Approved)).await;
+        assert_eq!(r.runs.load(Ordering::SeqCst), 0);
+        assert!(r.results[0].1.contains("path escapes the worktree"));
+        assert!(approval_states(&r).is_empty(), "the person is never asked about an action that cannot work");
+        assert_eq!(r.audit.statuses()[0], "DENIED");
     }
 }

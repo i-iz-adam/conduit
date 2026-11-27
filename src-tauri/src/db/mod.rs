@@ -9,11 +9,14 @@ use std::{
 };
 
 mod providers;
+mod worktrees;
+pub use worktrees::WorktreeRow;
 pub use providers::{AccountRow, AuditEntry, ModelRow, NewAccount, NewModel};
 
 const SCHEMA_V1: &str = include_str!("schema.sql");
 const SCHEMA_V2: &str = include_str!("schema_v2.sql");
-const LATEST_VERSION: i64 = 2;
+const SCHEMA_V3: &str = include_str!("schema_v3.sql");
+const LATEST_VERSION: i64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -51,7 +54,6 @@ pub struct Workspace {
     pub root_path: String,
     pub default_branch: String,
     pub is_self_dev: bool,
-    pub verify_cmd: String,
     pub stack: Vec<String>,
     pub last_opened_at: i64,
 }
@@ -299,22 +301,21 @@ impl Database {
 
 // ------------------------------------------------------------------ helpers
 
-const WORKSPACE_SELECT: &str = "SELECT id, name, root_path, default_branch, is_self_dev, verify_cmd,
+const WORKSPACE_SELECT: &str = "SELECT id, name, root_path, default_branch, is_self_dev,
                                        stack_json, last_opened_at FROM workspaces";
-const WORKSPACE_SELECT_BY_PATH: &str = "SELECT id, name, root_path, default_branch, is_self_dev, verify_cmd,
+const WORKSPACE_SELECT_BY_PATH: &str = "SELECT id, name, root_path, default_branch, is_self_dev,
                                                stack_json, last_opened_at FROM workspaces WHERE root_path = ?1";
 
 fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
-    let stack_json: String = r.get(6)?;
+    let stack_json: String = r.get(5)?;
     Ok(Workspace {
         id: r.get(0)?,
         name: r.get(1)?,
         root_path: r.get(2)?,
         default_branch: r.get(3)?,
         is_self_dev: r.get::<_, i64>(4)? != 0,
-        verify_cmd: r.get(5)?,
         stack: serde_json::from_str(&stack_json).unwrap_or_default(),
-        last_opened_at: r.get(7)?,
+        last_opened_at: r.get(6)?,
     })
 }
 
@@ -363,7 +364,13 @@ fn migrate(conn: &mut Connection) -> DbResult<()> {
         tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
-    debug_assert_eq!(LATEST_VERSION, 2);
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3)?;
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+    }
+    debug_assert_eq!(LATEST_VERSION, 3);
     Ok(())
 }
 
@@ -382,7 +389,7 @@ mod tests {
         let info = db().info().unwrap();
         assert!(info.fts5, "bundled SQLite must have FTS5");
         assert!(info.trigram);
-        assert_eq!(info.schema_version, 2);
+        assert_eq!(info.schema_version, 3);
     }
 
     #[test]
@@ -398,7 +405,7 @@ mod tests {
         conn.execute("INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count, capabilities_json, roles_json, priority) VALUES ('m2','o','auto-local','Local model','unlimited',0,'{}','[]',50)", []).unwrap();
         migrate(&mut conn).unwrap();
         let db = Database { conn: Mutex::new(conn) };
-        assert_eq!(db.info().unwrap().schema_version, 2);
+        assert_eq!(db.info().unwrap().schema_version, 3);
         let seeds: Vec<Option<String>> = db.list_accounts().unwrap().into_iter().map(|a| a.seed_id).collect();
         assert_eq!(seeds, [Some("gemini-free".into()), Some("ollama-local".into())]);
         assert!(db.list_models().unwrap().is_empty(), "stale unused placeholder models are dropped");
@@ -406,6 +413,29 @@ mod tests {
         crate::router::seed::seed_defaults(&db).unwrap();
         assert_eq!(db.list_accounts().unwrap().iter().filter(|a| a.kind == "gemini").count(), 1);
         assert!(db.find_model("g", "gemini-3.5-flash").unwrap().is_some());
+    }
+
+    #[test]
+    fn slice2_database_upgrades_to_v3_dropping_the_shell_verify_string() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        // A Slice 2 workspace carrying the old `&&` default.
+        conn.execute("INSERT INTO workspaces (id, name, root_path, created_at, last_opened_at) VALUES ('w1','conduit','/dev/conduit',1,1)", []).unwrap();
+        let old: String = conn.query_row("SELECT verify_cmd FROM workspaces WHERE id='w1'", [], |r| r.get(0)).unwrap();
+        assert!(old.contains("&&"), "precondition: the Slice 2 default was a shell string");
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.info().unwrap().schema_version, 3);
+        let ws = db.list_workspaces().unwrap();
+        assert_eq!((ws.len(), ws[0].name.as_str()), (1, "conduit"), "existing workspaces survive");
+        let c = db.get_verify_config("w1").unwrap();
+        assert_eq!((c.steps.len(), c.max_retries), (0, 3), "empty steps = auto-detect");
+        assert!(db.lock().prepare("SELECT verify_cmd FROM workspaces").is_err(), "the column is gone");
+        db.upsert_worktree("w1", 1, "conduit/issue-1", "/dev/conduit-wt-issue-1", "main", "abc").unwrap();
     }
 
     #[test]

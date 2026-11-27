@@ -2,6 +2,7 @@ import { useActiveWorkspace, useApp } from "../stores/app";
 import { VIEW_BY_ID, type ViewId } from "./registry";
 import { SettingsView } from "./SettingsView";
 import { WorkbenchView } from "./WorkbenchView";
+import { DirectorView } from "./DirectorView";
 
 function Row({ k, v, ok }: { k: string; v: string; ok?: boolean }) {
   return (
@@ -57,5 +58,6 @@ export function ViewRouter() {
   if (active === "workbench") {
     return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><WorkbenchView canvas={<Placeholder id="workbench" />} /></main>;
   }
+  if (active === "director") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><DirectorView /></main>;
   return <main className="min-w-0 flex-1 overflow-auto bg-obsidian"><Placeholder id={active} /></main>;
 }

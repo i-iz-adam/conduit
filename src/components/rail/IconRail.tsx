@@ -1,15 +1,18 @@
 import { VIEWS, type ViewDef } from "../../views/registry";
 import { useActiveWorkspace, useApp } from "../../stores/app";
 import { initials } from "../../lib/format";
+import { useApprovals } from "../../stores/approvals";
 
 function RailButton({ view }: { view: ViewDef }) {
   const active = useApp((s) => s.activeView === view.id);
   const setView = useApp((s) => s.setView);
   const Icon = view.icon;
+  // Pending approvals show on the Automations & Pending Decisions icon, as in the prototype.
+  const pending = useApprovals((s) => (view.id === "automations" ? s.pending.length : 0));
   return (
     <button
       onClick={() => setView(view.id)}
-      title={view.tooltip}
+      title={pending > 0 ? `${view.tooltip} (${pending} awaiting approval)` : view.tooltip}
       aria-label={view.tooltip}
       aria-current={active ? "page" : undefined}
       className={`relative flex h-10 w-10 items-center justify-center rounded-xl border transition-all ${
@@ -20,6 +23,7 @@ function RailButton({ view }: { view: ViewDef }) {
     >
       <Icon className="h-4 w-4" strokeWidth={2} />
       {active && <span className="absolute -left-[9px] h-5 w-1 rounded-r-full bg-accent" />}
+      {pending > 0 && <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-400 px-1 font-mono text-[9px] font-bold text-black">{pending}</span>}
     </button>
   );
 }
