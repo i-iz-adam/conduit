@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod cards;
+pub mod connectors;
 pub mod db;
 pub mod events;
 pub mod exec;
@@ -45,7 +46,8 @@ pub fn run() {
             let approvals = Arc::new(agent::approval::ApprovalHub::new(events.clone()));
             let gate = Arc::new(verify::VerifyGate::new());
             let index = Arc::new(index::IndexService::new(database.clone(), events.clone()));
-            let tools = agent::tools::registry_with(agent::tools::ToolDeps { db: database.clone(), exec: exec.clone(), gate: gate.clone(), sink: events.clone(), index: index.clone() });
+            let connectors = Arc::new(connectors::ConnectorRegistry::new(database.clone(), vault.clone(), Arc::new(connectors::OctocrabFactory), events.clone()));
+            let tools = agent::tools::registry_with(agent::tools::ToolDeps { db: database.clone(), exec: exec.clone(), gate: gate.clone(), sink: events.clone(), index: index.clone(), connectors: connectors.clone() });
             let cards = Arc::new(cards::CardBus::new(database.clone(), events.clone()));
             let router = Arc::new(router::Router::new(
                 database.clone(),
@@ -67,6 +69,7 @@ pub fn run() {
                 gate,
                 index: index.clone(),
                 cards,
+                connectors,
             });
             // Resume indexing and watching for the workspace that was open last time.
             ipc::index::activate_stored(index, app.state::<ipc::AppState>().db.clone());
@@ -125,6 +128,17 @@ pub fn run() {
             ipc::cards::card_clear_stale,
             ipc::cards::card_dismiss,
             ipc::cards::card_clear,
+            ipc::connectors::connectors_list,
+            ipc::connectors::connector_github_add,
+            ipc::connectors::connector_update,
+            ipc::connectors::connector_set_token,
+            ipc::connectors::connector_test,
+            ipc::connectors::connector_remove,
+            ipc::connectors::connector_bind,
+            ipc::connectors::connector_unbind,
+            ipc::connectors::workspace_repo_set,
+            ipc::connectors::github_list_issues,
+            ipc::connectors::github_pin,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Conduit");

@@ -1,6 +1,8 @@
 import { AlertTriangle, Check, X } from "lucide-react";
 import type { Card } from "../../lib/ipc";
 import { useCards } from "../../stores/cards";
+import { useConnectors } from "../../stores/connectors";
+import { styleOf } from "../connections/colors";
 import { getCardDef, type Accent } from "./registry";
 
 // Literal class names (Tailwind scans source text), one entry per accent.
@@ -35,6 +37,7 @@ export function CardShell({ card }: { card: Card }) {
   const highlighted = useCards((s) => s.highlighted === card.id);
   // Re-keyed on every automatic sync so the flash animation restarts.
   const flash = useCards((s) => s.flashes[card.id]);
+  const inst = useConnectors((s) => (card.instanceId ? s.instances.find((i) => i.id === card.instanceId) : undefined));
   const Icon = def.icon;
   const { Body } = def;
 
@@ -54,6 +57,7 @@ export function CardShell({ card }: { card: Card }) {
           <span className={`hidden shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] sm:inline ${PILL[def.accent]}`}>{card.compact ? `source · ${def.label}` : def.label}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {inst && <span title={`${inst.label} (${inst.identity || inst.status})`} className={`flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[9px] ${styleOf(inst.colorTag).pill}`}><span className={`h-1.5 w-1.5 rounded-full ${styleOf(inst.colorTag).dot}`} />{inst.label}</span>}
           {card.status === "error" && <span className="flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[9px] text-rose-300"><AlertTriangle className="h-3 w-3" />failed</span>}
           {card.stale && (
             <button

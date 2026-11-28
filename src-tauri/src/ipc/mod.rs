@@ -2,6 +2,7 @@
 
 pub mod cards;
 pub mod chat;
+pub mod connectors;
 pub mod index;
 pub mod providers;
 pub mod worktree;
@@ -31,6 +32,7 @@ pub struct AppState {
     pub gate: Arc<crate::verify::VerifyGate>,
     pub index: Arc<crate::index::IndexService>,
     pub cards: Arc<crate::cards::CardBus>,
+    pub connectors: Arc<crate::connectors::ConnectorRegistry>,
 }
 
 /// Forwards backend events to the WebView.
@@ -55,7 +57,7 @@ impl Serialize for CmdError {
 macro_rules! cmd_err_from {
     ($($t:ty),*) => {$(impl From<$t> for CmdError { fn from(e: $t) -> Self { CmdError(e.to_string()) } })*};
 }
-cmd_err_from!(DbError, crate::router::RouterError, crate::vault::VaultError, crate::router::providers::ProviderError);
+cmd_err_from!(DbError, crate::router::RouterError, crate::vault::VaultError, crate::router::providers::ProviderError, crate::connectors::ConnectorError, crate::connectors::github::GhError);
 
 impl From<String> for CmdError {
     fn from(e: String) -> Self { CmdError(e) }

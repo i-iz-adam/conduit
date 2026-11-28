@@ -18,16 +18,17 @@ function Toggle({ on, onClick, label }: { on: boolean; onClick: () => void; labe
   );
 }
 
-const TIER_ROWS: { cat: "file_write" | "terminal" | "git"; key: "fileWrite" | "terminal" | "git"; title: string; hint: string }[] = [
+const TIER_ROWS: { cat: "file_write" | "terminal" | "git" | "github"; key: "fileWrite" | "terminal" | "git" | "github"; title: string; hint: string }[] = [
   { cat: "file_write", key: "fileWrite", title: "Workspace File Writes", hint: "write_file and str_replace inside a worktree" },
   { cat: "terminal", key: "terminal", title: "Terminal Execution (Worktree)", hint: "cargo, pnpm, node, read-only git, and the verification gate" },
   { cat: "git", key: "git", title: "Git Commits", hint: "commits on conduit/* branches; nothing is ever pushed in this slice" },
+  { cat: "github", key: "github", title: "GitHub Writes", hint: "comments (later reviews and merges); they leave your machine, so Card is the safe setting" },
 ];
 
 function ApprovalTiers() {
   const [p, setP] = useState<PolicyView | null>(null);
   useEffect(() => { void ipc.policyGet().then(setP).catch(() => undefined); }, []);
-  const set = (cat: "file_write" | "terminal" | "git", tier: ToolTier) => void ipc.policySet(cat, tier).then(setP).catch(() => undefined);
+  const set = (cat: "file_write" | "terminal" | "git" | "github", tier: ToolTier) => void ipc.policySet(cat, tier).then(setP).catch(() => undefined);
   const opts: { t: ToolTier; label: string; on: string }[] = [
     { t: "auto", label: "Auto-Allow", on: "border-emerald-500/30 bg-emerald-500/20 text-emerald-300" },
     { t: "card", label: "Approval Card", on: "border-amber-500/30 bg-amber-500/20 text-amber-300" },

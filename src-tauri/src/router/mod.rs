@@ -681,7 +681,7 @@ mod tests {
         assert!(n_accounts >= 6 && n_models >= 10);
         // Every seeded limit is flagged unverified until the user edits it (unlimited rows have nothing to verify).
         assert!(db.list_models().unwrap().iter().all(|m| m.verified == (m.quota.window_type == WindowType::Unlimited)));
-        let m = db.list_models().unwrap().into_iter().find(|m| m.model_id == "llama-3.3-70b-versatile").unwrap();
+        let m = db.list_models().unwrap().into_iter().find(|m| m.model_id == "gemini-3.6-flash").unwrap();
         db.set_model_limits(&m.id, WindowType::Rpd, 500, 20, 0).unwrap();
         seed::seed_defaults(&db).unwrap();
         assert_eq!((db.list_accounts().unwrap().len(), db.list_models().unwrap().len()), (n_accounts, n_models));

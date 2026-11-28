@@ -20,6 +20,8 @@ pub enum ToolCategory {
     FileWrite,
     Terminal,
     Git,
+    /// Writes to GitHub (comments, reviews, merges): they leave the machine, so they always ask unless whitelisted.
+    Github,
 }
 
 impl ToolCategory {
@@ -29,6 +31,7 @@ impl ToolCategory {
             Self::FileWrite => "file_write",
             Self::Terminal => "terminal",
             Self::Git => "git",
+            Self::Github => "github",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -36,6 +39,7 @@ impl ToolCategory {
             "file_write" => Self::FileWrite,
             "terminal" => Self::Terminal,
             "git" => Self::Git,
+            "github" => Self::Github,
             _ => return None,
         })
     }
@@ -290,6 +294,8 @@ mod tests {
         db.kv_set("policy.file_write", "auto").unwrap();
         db.kv_set("policy.read", "deny").unwrap(); // ignored: reads cannot be locked out by mistake
         db.kv_set("policy.git", "garbage").unwrap();
+        assert_eq!(db.tier(ToolCategory::Github), Tier::Card, "external writes ask by default");
+        assert_eq!(ToolCategory::parse("github"), Some(ToolCategory::Github));
         assert_eq!((db.tier(ToolCategory::Terminal), db.tier(ToolCategory::FileWrite), db.tier(ToolCategory::Read), db.tier(ToolCategory::Git)), (Tier::Deny, Tier::Auto, Tier::Auto, Tier::Card));
     }
 }

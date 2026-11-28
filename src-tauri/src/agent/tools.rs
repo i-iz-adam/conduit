@@ -24,6 +24,7 @@ pub struct ToolDeps {
     pub gate: Arc<VerifyGate>,
     pub sink: Arc<dyn EventSink>,
     pub index: Arc<crate::index::IndexService>,
+    pub connectors: Arc<crate::connectors::ConnectorRegistry>,
 }
 
 pub struct CurrentTime;
@@ -93,6 +94,10 @@ pub fn registry_with(deps: ToolDeps) -> ToolRegistry {
     r.register(Arc::new(GitStatus));
     r.register(Arc::new(GitDiff));
     r.register(Arc::new(GitCommit));
+    r.register(Arc::new(crate::agent::github_tools::GithubListIssues { conn: deps.connectors.clone() }));
+    r.register(Arc::new(crate::agent::github_tools::GithubGetIssue { conn: deps.connectors.clone() }));
+    r.register(Arc::new(crate::agent::github_tools::GithubGetPr { conn: deps.connectors.clone() }));
+    r.register(Arc::new(crate::agent::github_tools::GithubComment { conn: deps.connectors.clone() }));
     r
 }
 

@@ -4,6 +4,7 @@ import { SettingsView } from "./SettingsView";
 import { WorkbenchView } from "./WorkbenchView";
 import { DirectorView } from "./DirectorView";
 import { MemoryView } from "./MemoryView";
+import { ConnectionsView } from "./ConnectionsView";
 
 function Row({ k, v, ok }: { k: string; v: string; ok?: boolean }) {
   return (
@@ -59,6 +60,7 @@ export function ViewRouter() {
   if (active === "workbench") {
     return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><WorkbenchView empty={<SystemCard />} /></main>;
   }
+  if (active === "connections") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><ConnectionsView /></main>;
   if (active === "memory") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><MemoryView /></main>;
   if (active === "director") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><DirectorView /></main>;
   return <main className="min-w-0 flex-1 overflow-auto bg-obsidian"><Placeholder id={active} /></main>;

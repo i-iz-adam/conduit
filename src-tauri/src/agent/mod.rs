@@ -7,6 +7,7 @@ pub mod card_tools;
 pub mod exec_tools;
 pub mod fs_tools;
 pub mod git_tools;
+pub mod github_tools;
 pub mod index_tools;
 pub mod tools;
 

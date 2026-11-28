@@ -11,6 +11,7 @@ import { Toasts } from "./components/ui/Toasts";
 import { startRouterEvents } from "./stores/router";
 import { startChatEvents } from "./stores/chat";
 import { startCardEvents } from "./stores/cards";
+import { startConnectorEvents } from "./stores/connectors";
 
 export default function App() {
   const { init, ready, error } = useApp();
@@ -18,7 +19,7 @@ export default function App() {
   useEffect(() => {
     let cleanup: Array<() => void> = [];
     let cancelled = false;
-    void Promise.all([startRouterEvents(), startChatEvents(), startTerminalEvents(), startApprovalEvents(), startWorktreeEvents(), startCardEvents()]).then((fns) => {
+    void Promise.all([startRouterEvents(), startChatEvents(), startTerminalEvents(), startApprovalEvents(), startWorktreeEvents(), startCardEvents(), startConnectorEvents()]).then((fns) => {
       if (cancelled) fns.forEach((f) => f()); else cleanup = fns;
     }).catch(() => undefined);
     return () => { cancelled = true; cleanup.forEach((f) => f()); };

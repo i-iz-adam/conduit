@@ -275,11 +275,12 @@ pub struct PolicyView {
     pub file_write: Tier,
     pub terminal: Tier,
     pub git: Tier,
+    pub github: Tier,
 }
 
 fn policy_view(db: &Database) -> PolicyView {
     use crate::agent::approval::PolicySource;
-    PolicyView { file_write: db.tier(ToolCategory::FileWrite), terminal: db.tier(ToolCategory::Terminal), git: db.tier(ToolCategory::Git) }
+    PolicyView { file_write: db.tier(ToolCategory::FileWrite), terminal: db.tier(ToolCategory::Terminal), git: db.tier(ToolCategory::Git), github: db.tier(ToolCategory::Github) }
 }
 
 #[tauri::command]

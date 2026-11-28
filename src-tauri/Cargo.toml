@@ -39,6 +39,12 @@ blake3 = "1"
 notify = "8"
 regex = "1"
 toml = "0.8"
+# Slice 5: query-string encoding and API base URL validation (already in the lockfile through tauri).
+url = "2"
+
+# Slice 5: GitHub connector. Default features are off on purpose: `retry` would replay POSTs (duplicate PRs), and the
+# default JWT backend (aws-lc) needs a C toolchain with NASM on Windows and is only used for GitHub App auth.
+octocrab = { version = "0.54", default-features = false, features = ["default-client", "rustls", "rustls-ring", "follow-redirect", "timeout"] }
 
 # Process-tree kill on Unix (Windows uses `taskkill /T`, no extra crate).
 [target.'cfg(unix)'.dependencies]

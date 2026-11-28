@@ -250,15 +250,45 @@ export interface VerifyStepCfg {
 export interface VerifyConfigView { steps: VerifyStepCfg[]; configured: boolean; maxRetries: number }
 export interface RunSummary { runId: string; exitCode: number | null; timedOut: boolean; cancelled: boolean; error: string | null }
 
+// ---------------------------------------------------------------- connectors (Slice 5)
+export type ColorTag = "indigo" | "emerald" | "amber" | "rose" | "cyan" | "violet";
+export type ConnectorStatus = "connected" | "error" | "rate_limited" | "disconnected";
+export interface RateLimit { limit: number; remaining: number; resetAt: number }
+export interface InstanceHealth { scopes?: string[]; tokenExpiresAt?: string | null; rate?: RateLimit | null; latencyMs?: number }
+export interface ConnectorBinding { workspaceId: string; instanceId: string; isDefault: boolean; enabled: boolean }
+export interface ConnectorInstance {
+  id: string;
+  connectorType: string;
+  alias: string;
+  label: string;
+  colorTag: ColorTag;
+  authMethod: string;
+  config: { apiBase?: string };
+  status: ConnectorStatus;
+  identity: string;
+  health: InstanceHealth;
+  lastCheckedAt: number | null;
+  lastError: string;
+  createdAt: number;
+  hasKey: boolean;
+  apiBase: string;
+  bindings: ConnectorBinding[];
+}
+export interface RepoView { slug: string; manual: boolean }
+export interface ConnectorsState { instances: ConnectorInstance[]; workspaceId: string | null; repo: RepoView | null; repoNote: string | null }
+export interface AddGithubArgs { alias: string; label: string; colorTag: ColorTag; token: string; apiBase?: string; bindActive: boolean; makeDefault: boolean }
+export interface IssueSummary { number: number; title: string; state: string; labels: string[]; assignees: string[]; author: string; comments: number; url: string; createdAt: string; updatedAt: string }
+
 export type ToolTier = "auto" | "card" | "deny";
-export type ToolCategory = "read" | "file_write" | "terminal" | "git";
-export interface PolicyView { fileWrite: ToolTier; terminal: ToolTier; git: ToolTier }
+export type ToolCategory = "read" | "file_write" | "terminal" | "git" | "github";
+export interface PolicyView { fileWrite: ToolTier; terminal: ToolTier; git: ToolTier; github: ToolTier }
 
 export type ApprovalDetail =
   | { kind: "diff"; path: string; isNew: boolean; additions: number; deletions: number; rows: { k: "add" | "del" | "ctx" | "gap"; t: string }[]; truncated: boolean }
   | { kind: "command"; argv: string[]; display: string; cwd: string; timeoutSecs: number }
   | { kind: "verify"; steps: { name: string; argv: string[]; cwd: string }[]; includeBuild: boolean }
   | { kind: "commit"; branch: string; message: string; files: { code: string; path: string }[] }
+  | { kind: "github"; action: "comment"; repo: string; number: number; body: string; instance: { alias: string; colorTag: ColorTag; identity: string } }
   | { kind?: string; [k: string]: unknown };
 
 export interface ApprovalRequest {
@@ -394,6 +424,17 @@ export const ipc = {
   approvalList: () => invoke<ApprovalRequest[]>("approval_list"),
   policyGet: () => invoke<PolicyView>("policy_get"),
   policySet: (category: ToolCategory, tier: ToolTier) => invoke<PolicyView>("policy_set", { category, tier }),
+  connectorsList: () => invoke<ConnectorsState>("connectors_list"),
+  connectorGithubAdd: (args: AddGithubArgs) => invoke<ConnectorInstance>("connector_github_add", { args }),
+  connectorUpdate: (id: string, patch: { alias?: string; label?: string; colorTag?: ColorTag }) => invoke<ConnectorInstance>("connector_update", { id, ...patch }),
+  connectorSetToken: (id: string, token: string) => invoke<ConnectorInstance>("connector_set_token", { id, token }),
+  connectorTest: (id: string) => invoke<ConnectorInstance>("connector_test", { id }),
+  connectorRemove: (id: string) => invoke<void>("connector_remove", { id }),
+  connectorBind: (instanceId: string, workspaceId: string, enabled: boolean, isDefault: boolean) => invoke<void>("connector_bind", { instanceId, workspaceId, enabled, isDefault }),
+  connectorUnbind: (instanceId: string, workspaceId: string) => invoke<void>("connector_unbind", { instanceId, workspaceId }),
+  workspaceRepoSet: (workspaceId: string, repo: string | null) => invoke<RepoView | null>("workspace_repo_set", { workspaceId, repo }),
+  githubListIssues: (labels: string[], issueState = "open", instance?: string) => invoke<IssueSummary[]>("github_list_issues", { issueState, labels, limit: 30, instance: instance ?? null }),
+  githubPin: (number: number, instance?: string) => invoke<string>("github_pin", { number, instance: instance ?? null }),
   auditRecent: (limit?: number) => invoke<AuditEntry[]>("audit_recent", { limit }),
 };
 
@@ -418,5 +459,6 @@ export const events = {
   onCardEdge: (cb: (e: CardEdgeEvent) => void): Promise<UnlistenFn> => listen<CardEdgeEvent>("card:edge", (e) => cb(e.payload)),
   onCardRemove: (cb: (id: string) => void): Promise<UnlistenFn> => listen<{ id: string }>("card:remove", (e) => cb(e.payload.id)),
   onCardCleared: (cb: (sessionId: string) => void): Promise<UnlistenFn> => listen<{ sessionId: string }>("card:cleared", (e) => cb(e.payload.sessionId)),
+  onConnectorsChanged: (cb: () => void): Promise<UnlistenFn> => listen("connectors:changed", () => cb()),
   onChat: (cb: (e: ChatEventPayload) => void): Promise<UnlistenFn> => listen<ChatEventPayload>("chat:event", (e) => cb(e.payload)),
 };

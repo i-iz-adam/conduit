@@ -168,3 +168,6 @@ pnpm tauri dev      # "What time is it? Draft a 30 minute sync with sarah at tha
 * A utility call is only linked to calls in the same conversation; unconsumed utility calls from earlier messages are gone.
 * Connector pills: `instanceId` is stored and carried, the pill itself lands with the Connections Hub (Slice 5+/Issue #1).
 * Cards belong to the conversation (`workbench` session) and survive restarts; "Clear" / "Clear canvas" removes them.
+
+## GitHub cards (Slice 5)
+`github.issue` and `github.pr` are produced by `github_get_issue` / `github_get_pr` (`CardMode::Always`) and by the Hub's "Pin to Workbench" (`github_pin`, origin `user`). `CardDraft.instance_id` is the connector instance; `CardShell` renders its coloured pill. Both export `/url`.

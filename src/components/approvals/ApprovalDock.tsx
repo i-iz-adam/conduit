@@ -3,11 +3,13 @@ import { Check, ShieldAlert, X } from "lucide-react";
 import { useApprovals } from "../../stores/approvals";
 import type { ApprovalDetail, ApprovalRequest } from "../../lib/ipc";
 import { DiffRows } from "../diff/DiffView";
+import { styleOf } from "../connections/colors";
 
 const CATEGORY_LABEL: Record<string, string> = {
   file_write: "File write",
   terminal: "Terminal execution",
   git: "Git commit",
+  github: "GitHub write",
 };
 
 function Detail({ d }: { d: ApprovalDetail }) {
@@ -60,6 +62,20 @@ function Detail({ d }: { d: ApprovalDetail }) {
         </div>
       );
     }
+    case "github": {
+      const x = d as Extract<ApprovalDetail, { kind: "github" }>;
+      const st = styleOf(x.instance.colorTag);
+      return (
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-300">
+            <span>Comment on {x.repo}#{x.number} as</span>
+            <span className={`rounded-full border px-2 py-0.5 text-[10px] ${st.pill}`}>@github:{x.instance.alias}{x.instance.identity ? ` (${x.instance.identity})` : ""}</span>
+          </div>
+          <div className="max-h-40 select-text overflow-auto whitespace-pre-wrap rounded-lg border bg-[#0B0D10] px-2.5 py-2 text-[11px] text-slate-200">{x.body}</div>
+          <div className="font-mono text-[10px] text-slate-500">posted publicly to GitHub once approved</div>
+        </div>
+      );
+    }
     default:
       return <pre className="max-h-40 overflow-auto rounded-lg border bg-[#0B0D10] p-2 font-mono text-[10px] text-slate-400">{JSON.stringify(d, null, 2)}</pre>;
   }
@@ -77,7 +93,7 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
         <span className="ml-auto font-mono text-[10px] text-slate-500">{req.tool}</span>
       </div>
       <Detail d={req.detail} />
-      {req.root && <div className="mt-2 truncate font-mono text-[10px] text-slate-500" title={req.root}>worktree: {req.root}</div>}
+      {req.root && req.category !== "github" && <div className="mt-2 truncate font-mono text-[10px] text-slate-500" title={req.root}>worktree: {req.root}</div>}
       <input
         value={reason}
         onChange={(e) => setReason(e.target.value)}
