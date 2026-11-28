@@ -3,6 +3,7 @@
 //! Reads work in any workspace folder; writes require an active worktree and never touch the main tree.
 
 use super::{Preview, Tool, ToolContext, ToolError, ToolRisk, WorktreeCtx};
+use crate::cards::{trim_args, CardDraft, CardInput, CardMode, Export};
 use crate::router::types::ToolSpec;
 use crate::scope::{Scope, ScopeError};
 use crate::textdiff;
@@ -175,9 +176,34 @@ impl Tool for ReadFile {
         Ok(Preview { summary: args["path"].as_str().unwrap_or("").to_string(), detail: Value::Null })
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        read_core(&args, ctx)
+    }
+    fn card_mode(&self) -> CardMode {
+        // Reading is a Conductor-only line unless a later call (for example an edit of this file) consumes it.
+        CardMode::OnConsume
+    }
+    fn card(&self, i: &CardInput<'_>) -> CardDraft {
+        let path = i.args["path"].as_str().unwrap_or("").to_string();
+        let excerpt: String = i.output.lines().take(30).collect::<Vec<_>>().join("\n");
+        CardDraft {
+            kind: "file.read".into(),
+            title: path.clone(),
+            data: json!({ "path": path, "lines": i.output.lines().count(), "excerpt": excerpt }),
+            exports: if path.is_empty() { vec![] } else { vec![Export { pointer: "/path".into(), value: path }] },
+            ..Default::default()
+        }
+    }
+}
+
+/// Shared by `read_file` and `read_file_range`. Secret files (`.env*`, keys, certificates) are refused and
+/// anything that looks like a credential in the returned text is masked (line count is preserved).
+pub(crate) fn read_core(args: &Value, ctx: &ToolContext) -> Result<String, ToolError> {
         let scope = scope_of(ctx)?;
-        let abs = scope.resolve_existing(str_arg(&args, "path")?)?;
+        let abs = scope.resolve_existing(str_arg(args, "path")?)?;
         let rel = scope.rel_display(&abs);
+        if crate::index::rules::is_secret_name(abs.file_name().and_then(|n| n.to_str()).unwrap_or("")) {
+            return Err(ToolError(format!("{rel} is a secret/key file; the agent cannot read it")));
+        }
         let md = std::fs::metadata(&abs).map_err(|e| ToolError(format!("{rel}: {e}")))?;
         if md.is_dir() {
             return Err(ToolError(format!("{rel} is a directory; use list_dir")));
@@ -191,6 +217,7 @@ impl Tool for ReadFile {
             return Err(ToolError(format!("{rel} looks like a binary file ({} bytes)", bytes.len())));
         }
         let text = String::from_utf8_lossy(&bytes);
+        let text = crate::index::redact::redact(&text);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
         let start = (args["start_line"].as_u64().unwrap_or(1) as usize).max(1);
@@ -216,6 +243,30 @@ impl Tool for ReadFile {
         }
         let more = if end < total { format!("[{} more lines; call again with start_line={}]\n", total - end, end + 1) } else { String::new() };
         Ok(format!("[{rel} | lines {start}-{end} of {total}]\n{body}{more}"))
+}
+
+/// `read_file_range(path, start, end)`: the precise companion of `search_code` hits (same implementation as
+/// `read_file`, line numbers on by default).
+pub struct ReadFileRange;
+
+#[async_trait]
+impl Tool for ReadFileRange {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_file_range".into(),
+            description: "Read lines start..end (1-based, inclusive, at most 400) of a workspace file, with line numbers. Use it on the path and line range returned by search_code.".into(),
+            parameters: json!({"type":"object","properties":{"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}},"required":["path","start","end"]}),
+        }
+    }
+    fn prepare(&self, args: &Value, _ctx: &ToolContext) -> Result<Preview, ToolError> {
+        Ok(Preview { summary: format!("{} {}-{}", args["path"].as_str().unwrap_or(""), args["start"], args["end"]), detail: Value::Null })
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        let (start, end) = (args["start"].as_u64().ok_or_else(|| ToolError("start must be a positive integer".into()))?, args["end"].as_u64().ok_or_else(|| ToolError("end must be a positive integer".into()))?);
+        if end < start {
+            return Err(ToolError("end must be >= start".into()));
+        }
+        read_core(&json!({"path": args["path"], "start_line": start, "end_line": end, "line_numbers": true}), ctx)
     }
 }
 
@@ -287,6 +338,15 @@ impl Tool for ListDir {
 
 // ------------------------------------------------------------------ write_file / str_replace
 
+/// The Workbench card for an executed edit: the same diff rows the approval card showed, plus the outcome.
+fn diff_card(i: &CardInput<'_>) -> CardDraft {
+    let mut data = if i.detail.is_object() { i.detail.clone() } else { json!({}) };
+    data["output"] = json!(i.output);
+    data["args"] = trim_args(i.args);
+    let path = i.detail["path"].as_str().or_else(|| i.args["path"].as_str()).unwrap_or("file").to_string();
+    CardDraft { kind: "code.diff".into(), title: path, data, ..Default::default() }
+}
+
 pub struct WriteFile;
 
 #[async_trait]
@@ -306,6 +366,12 @@ impl Tool for WriteFile {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         commit_plan(&plan_write_file(ctx, &args)?)
+    }
+    fn card_mode(&self) -> CardMode {
+        CardMode::Always
+    }
+    fn card(&self, i: &CardInput<'_>) -> CardDraft {
+        diff_card(i)
     }
 }
 
@@ -328,6 +394,11 @@ impl Tool for StrReplace {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         commit_plan(&plan_str_replace(ctx, &args)?)
+    }    fn card_mode(&self) -> CardMode {
+        CardMode::Always
+    }
+    fn card(&self, i: &CardInput<'_>) -> CardDraft {
+        diff_card(i)
     }
 }
 

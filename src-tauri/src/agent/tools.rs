@@ -1,10 +1,12 @@
 //! Built-in tools. `current_time` is the Slice 2 demo tool; Slice 3 adds the scoped file, process,
 //! verification and git tools.
 
+use super::card_tools::DraftEvent;
 use super::exec_tools::{RunCommand, RunVerify};
 use super::fs_tools::{ListDir, ReadFile, StrReplace, WriteFile};
 use super::git_tools::{GitCommit, GitDiff, GitStatus};
 use super::{Tool, ToolContext, ToolError, ToolRegistry};
+use crate::cards::{CardDraft, CardInput, CardMode, Export};
 use crate::db::Database;
 use crate::events::EventSink;
 use crate::exec::ExecService;
@@ -21,6 +23,7 @@ pub struct ToolDeps {
     pub exec: Arc<ExecService>,
     pub gate: Arc<VerifyGate>,
     pub sink: Arc<dyn EventSink>,
+    pub index: Arc<crate::index::IndexService>,
 }
 
 pub struct CurrentTime;
@@ -32,6 +35,22 @@ impl Tool for CurrentTime {
             name: "current_time".into(),
             description: "Returns the current UTC date and time as an ISO-8601 string.".into(),
             parameters: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn card_mode(&self) -> CardMode {
+        // A read-only utility: a compact line in the Conductor, a small linked source node only if consumed.
+        CardMode::OnConsume
+    }
+
+    fn card(&self, i: &CardInput<'_>) -> CardDraft {
+        let iso = i.output.trim().to_string();
+        CardDraft {
+            kind: "tool.current_time".into(),
+            title: "Current time".into(),
+            data: json!({ "iso": iso }),
+            exports: vec![Export { pointer: "/iso".into(), value: iso }],
+            ..Default::default()
         }
     }
 
@@ -64,6 +83,9 @@ pub fn registry_with(deps: ToolDeps) -> ToolRegistry {
     let mut r = default_registry();
     r.register(Arc::new(ReadFile));
     r.register(Arc::new(ListDir));
+    r.register(Arc::new(crate::agent::fs_tools::ReadFileRange));
+    r.register(Arc::new(crate::agent::index_tools::SearchCode { index: deps.index.clone() }));
+    r.register(Arc::new(DraftEvent));
     r.register(Arc::new(WriteFile));
     r.register(Arc::new(StrReplace));
     r.register(Arc::new(RunCommand { exec: deps.exec.clone() }));

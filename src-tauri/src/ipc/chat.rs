@@ -99,6 +99,7 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
     let (router, tools, sessions, runs) = (state.router.clone(), state.tools.clone(), state.chat.sessions.clone(), state.chat.runs.clone());
     let (approver, policy, audit): (Arc<dyn Approver>, Arc<dyn PolicySource>, Arc<dyn AuditSink>) = (state.approvals.clone(), state.db.clone(), state.db.clone());
     let (rid, sid) = (run_id.clone(), session_id.clone());
+    let card_scope = crate::cards::CardScope { bus: state.cards.clone(), session_id: session_id.clone() };
     // Sync commands run on the main thread, which has no Tokio reactor: use Tauri's runtime handle.
     let handle = tauri::async_runtime::spawn(async move {
         let emit_app = app.clone();
@@ -106,7 +107,7 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
         let emit = move |ev: AgentEvent| {
             let _ = emit_app.emit("chat:event", json!({"runId": r2, "sessionId": s2, "event": ev}));
         };
-        let cfg = AgentConfig { mode, approver: Some(approver), policy: Some(policy), audit: Some(audit), ..Default::default() };
+        let cfg = AgentConfig { mode, approver: Some(approver), policy: Some(policy), audit: Some(audit), cards: Some(card_scope), ..Default::default() };
         if let Ok(out) = run_agent(router.as_ref(), &tools, &cfg, history, &ctx, &emit).await {
             // Persist the transcript without the system prompt.
             let mut msgs = out.messages;
@@ -134,5 +135,7 @@ pub fn chat_cancel(app: AppHandle, state: State<'_, AppState>, run_id: String) -
 #[tauri::command]
 pub fn chat_reset(state: State<'_, AppState>, session_id: String) -> CmdResult<()> {
     state.chat.sessions.lock().unwrap().remove(&session_id);
+    // The Workbench cards belong to the conversation that produced them: a new conversation starts clean.
+    state.cards.clear(&session_id)?;
     Ok(())
 }

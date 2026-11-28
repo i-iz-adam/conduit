@@ -10,7 +10,8 @@ export type ChatItem =
   | { id: number; kind: "error"; text: string }
   | { id: number; kind: "note"; text: string };
 
-const SESSION = "workbench";
+/** The one conversation (and card DAG) the Workbench shows. */
+export const SESSION = "workbench";
 let seq = 1;
 
 interface ChatStore {

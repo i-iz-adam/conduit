@@ -21,7 +21,7 @@ export const VIEWS: ViewDef[] = [
   { id: "director",    title: "The Director — Coding & Research", tooltip: "2. The Director (Multi-Agent Coding & Research)", action: "Run verification",   icon: Cpu,        group: "top",    arrivesIn: "Slice 6: multi-agent Director" },
   { id: "connections", title: "Connections Hub",                  tooltip: "3. Connections Hub",                              action: "Catalog",            icon: Plug,       group: "top",    arrivesIn: "Slice 5 (GitHub), then self-dev Issue #1" },
   { id: "automations", title: "Automations & Pending Decisions",  tooltip: "4. Automations & Pending Decisions",              action: "Simulate Email",     icon: Zap,        group: "top",    arrivesIn: "Self-dev Issue #7" },
-  { id: "memory",      title: "Memory & Smart Indexer (FTS5)",    tooltip: "5. Memory & Smart Indexer (SQLite FTS5)",         action: "Re-Index",           icon: Database,   group: "bottom", arrivesIn: "Slice 4: FTS5 code indexer" },
+  { id: "memory",      title: "Memory & Smart Indexer (FTS5)",    tooltip: "5. Memory & Smart Indexer (SQLite FTS5)",         action: "Re-Index",           icon: Database,   group: "bottom", arrivesIn: "Live (Slice 4). Chat, email and issue indexing arrive with Slices 5-6" },
   { id: "soul",        title: "Soul & Skills Studio",             tooltip: "6. Soul & Skills Studio",                         action: "Pending Proposals",  icon: Sparkles,   group: "bottom", arrivesIn: "Self-dev Issue #8" },
   { id: "settings",    title: "Settings — Providers & Security",  tooltip: "7. Settings (Providers, Auto-Router & Security)", action: "Simulate 429",       icon: Settings,   group: "bottom", arrivesIn: "Slice 2: provider router + quotas" },
 ];

@@ -32,6 +32,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 async-trait = "0.1"
 
+# Slice 4: code indexer. `ignore` = gitignore-aware walker, `blake3` = content hashes, `notify` = file watcher,
+# `regex` = symbol extractor + secret redaction, `toml` = Cargo.toml parsing for stack detection.
+ignore = "0.4"
+blake3 = "1"
+notify = "8"
+regex = "1"
+toml = "0.8"
+
 # Process-tree kill on Unix (Windows uses `taskkill /T`, no extra crate).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

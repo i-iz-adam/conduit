@@ -3,11 +3,14 @@
 //! every `ToolRisk::Write` call through validation, the policy tier, an approval card and the audit log.
 
 pub mod approval;
+pub mod card_tools;
 pub mod exec_tools;
 pub mod fs_tools;
 pub mod git_tools;
+pub mod index_tools;
 pub mod tools;
 
+use crate::cards::{generic_draft, CardDraft, CardInput, CardMode, CardRun, CardScope};
 use crate::router::select::{AutoMode, Needs};
 use crate::router::types::*;
 use approval::{ApprovalRequest, Approver, AuditSink, Decision, PolicySource, Tier, ToolCategory};
@@ -84,6 +87,18 @@ pub trait Tool: Send + Sync {
         Ok(Preview::default())
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError>;
+
+    /// Reactive Card Engine hook: when does a call of this tool become a Workbench card?
+    /// `Never` (default) keeps the tool Conductor-only; `OnConsume` is for read-only utilities (they appear as a
+    /// small source node only when a later call consumes their output); `Always` is for stateful tools.
+    fn card_mode(&self) -> CardMode {
+        CardMode::Never
+    }
+    /// Describes the card for one executed call. Only called when `card_mode()` is not `Never`. The default is a
+    /// generic card (arguments + output); override it to pick a registry `kind`, `exports` and `live_args`.
+    fn card(&self, input: &CardInput<'_>) -> CardDraft {
+        generic_draft(input)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -153,11 +168,13 @@ pub struct AgentConfig {
     /// Tier per tool category. `None` means Card for everything that is not a read.
     pub policy: Option<Arc<dyn PolicySource>>,
     pub audit: Option<Arc<dyn AuditSink>>,
+    /// Where tool results become Workbench cards. `None` (tests, headless runs) means no cards.
+    pub cards: Option<CardScope>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { mode: AutoMode::Fast, max_turns: MAX_TURNS, max_tokens: None, approver: None, policy: None, audit: None }
+        Self { mode: AutoMode::Fast, max_turns: MAX_TURNS, max_tokens: None, approver: None, policy: None, audit: None, cards: None }
     }
 }
 
@@ -186,7 +203,11 @@ fn short_args(v: &Value) -> String {
 }
 
 /// One tool call: validate -> policy tier -> (approval card) -> execute, auditing every decision.
-async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx: &ToolContext, emit: &(dyn Fn(AgentEvent) + Send + Sync)) -> (bool, String) {
+/// `(ok, output, preview)`; the preview is `Some` only when the tool really executed (not when it was denied,
+/// blocked or rejected its arguments), because only executed calls can become cards.
+type Executed = (bool, String, Option<Preview>);
+
+async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx: &ToolContext, emit: &(dyn Fn(AgentEvent) + Send + Sync)) -> Executed {
     let name = call.name.as_str();
     let audit = |action: &str, status: &str| {
         if let Some(a) = &cfg.audit {
@@ -199,7 +220,7 @@ async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx
         Ok(p) => p,
         Err(e) => {
             audit(&format!("{name}: {e}"), "DENIED");
-            return (false, format!("error: {e}"));
+            return (false, format!("error: {e}"), None);
         }
     };
     let action = if prep.summary.is_empty() { format!("{name} {}", short_args(&call.arguments)) } else { format!("{name}: {}", prep.summary) };
@@ -211,13 +232,13 @@ async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx
         Tier::Deny => {
             audit(&action, "DENIED");
             state("blocked");
-            return (false, "denied: this kind of action is set to Hard Deny in Settings > Security & Sandbox. Do not retry; tell the user what you wanted to do and why.".into());
+            return (false, "denied: this kind of action is set to Hard Deny in Settings > Security & Sandbox. Do not retry; tell the user what you wanted to do and why.".into(), None);
         }
         Tier::Card => {
             let Some(approver) = &cfg.approver else {
                 audit(&action, "DENIED");
                 state("blocked");
-                return (false, "denied: approval is not available in this context, so write actions cannot run.".into());
+                return (false, "denied: approval is not available in this context, so write actions cannot run.".into(), None);
             };
             state("waiting");
             let req = ApprovalRequest {
@@ -240,14 +261,14 @@ async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx
                     audit(&action, "DENIED");
                     state("denied");
                     let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
-                    return (false, format!("denied by the user{why}. Do not retry the same action; ask what they would like instead."));
+                    return (false, format!("denied by the user{why}. Do not retry the same action; ask what they would like instead."), None);
                 }
             }
         }
     }
     match t.execute(call.arguments.clone(), ctx).await {
-        Ok(o) => (true, o),
-        Err(e) => (false, format!("error: {e}")),
+        Ok(o) => (true, o, Some(prep)),
+        Err(e) => (false, format!("error: {e}"), Some(prep)),
     }
 }
 
@@ -262,6 +283,7 @@ pub async fn run_agent(
     let specs = tools.specs();
     let needs = Needs { tools: !specs.is_empty(), ..Default::default() };
     let mut final_text = String::new();
+    let mut card_run = cfg.cards.clone().map(|scope| CardRun::new(scope, ctx.workspace_id.clone(), ctx.run_id.clone()));
 
     for turn in 1..=cfg.max_turns {
         emit(AgentEvent::TurnStart { turn, model: None });
@@ -286,10 +308,20 @@ pub async fn run_agent(
         messages.push(ChatMessage::assistant_with_calls(c.text, c.tool_calls.clone()));
         for call in &c.tool_calls {
             emit(AgentEvent::ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() });
-            let (ok, output) = match tools.get(&call.name) {
-                None => (false, format!("unknown tool `{}`; available: {}", call.name, specs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))),
-                Some(t) => execute_call(t, call, cfg, ctx, emit).await,
+            // `depends_on: [card ids]` is reserved for the card engine and never reaches the tool.
+            let (clean_args, explicit_deps) = crate::cards::flow::split_depends_on(&call.arguments);
+            let exec_call = ToolCall { arguments: clean_args.clone(), ..call.clone() };
+            let (ok, output, executed) = match tools.get(&call.name) {
+                None => (false, format!("unknown tool `{}`; available: {}", call.name, specs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")), None),
+                Some(t) => execute_call(t, &exec_call, cfg, ctx, emit).await,
             };
+            if let (Some(run), Some(t), Some(prev)) = (card_run.as_mut(), tools.get(&call.name), executed.as_ref()) {
+                let mode = t.card_mode();
+                if mode != CardMode::Never {
+                    let input = CardInput { name: &call.name, args: &clean_args, summary: &prev.summary, detail: &prev.detail, output: &output, ok };
+                    run.on_tool_result(&call.id, mode, t.card(&input), ok, &clean_args, &explicit_deps);
+                }
+            }
             let output = cap_output(output);
             emit(AgentEvent::ToolResult { id: call.id.clone(), name: call.name.clone(), ok, output: output.clone() });
             messages.push(ChatMessage::tool_result(call, output));

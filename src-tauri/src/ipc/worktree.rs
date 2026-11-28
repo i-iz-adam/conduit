@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::State;
 
-fn active_workspace(db: &Database) -> CmdResult<Workspace> {
+pub(crate) fn active_workspace(db: &Database) -> CmdResult<Workspace> {
     let id = db.kv_get("active_workspace_id")?.ok_or("open a workspace folder first")?;
     db.get_workspace(&id)?.ok_or_else(|| "the active workspace no longer exists".into())
 }
@@ -71,7 +71,7 @@ fn view(row: WorktreeRow, active: bool) -> WorktreeView {
     WorktreeView { row, exists, clean, changed_files, head_branch, active, dir_name, error }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
     tokio::task::spawn_blocking(f).await.map_err(|e| format!("background task failed: {e}").into())
 }
 
@@ -106,6 +106,7 @@ pub async fn worktree_create(state: State<'_, AppState>, issue_number: u64, base
     .map_err(|e| e.to_string())?;
     let row = state.db.upsert_worktree(&ws.id, issue_number as i64, &created.branch, &created.path, &created.base_branch, &created.base_sha)?;
     state.db.kv_set(&active_key(&ws.id), &row.id)?;
+    super::index::kick_activate(&state);
     let _ = state.db.audit(Some(&ws.id), "user", &format!("worktree create issue #{issue_number} at {}", created.path), "APPROVED");
     Ok(blocking(move || view(row, true)).await?)
 }
@@ -125,6 +126,11 @@ pub async fn worktree_remove(state: State<'_, AppState>, id: String, force: bool
     .await?
     .map_err(|e| e.to_string())?;
     state.db.delete_worktree_row(&id)?;
+    {
+        let index = state.index.clone();
+        let scope = crate::index::worktree_scope(&id);
+        blocking(move || index.remove_scope(&scope)).await?;
+    }
     if active_worktree(&state.db, &ws.id).is_none() {
         state.db.kv_set(&active_key(&ws.id), "")?;
     }
@@ -145,6 +151,7 @@ pub fn worktree_use(state: State<'_, AppState>, id: Option<String>) -> CmdResult
         }
         None => state.db.kv_set(&active_key(&ws.id), "")?,
     }
+    super::index::kick_activate(&state);
     Ok(())
 }
 

@@ -41,3 +41,21 @@
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 .toast-enter { animation: toastIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+
+/* Reactive Card Engine: highlight, connector pulse, synced-field flash (from the prototype). */
+.card-highlight {
+  border-color: rgba(99, 102, 241, 0.9) !important;
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.45), 0 0 26px -4px rgba(99, 102, 241, 0.4) !important;
+}
+/* pathLength=1 normalises every line, so one keyframe set fits any length: a 35% dash travels start to end. */
+@keyframes connectorPulse {
+  from { stroke-dashoffset: 0.35; opacity: 1; }
+  85% { opacity: 1; }
+  to { stroke-dashoffset: -1; opacity: 0; }
+}
+.connector-pulse { stroke-dasharray: 0.35 2; opacity: 0; animation: connectorPulse 0.85s cubic-bezier(0.4, 0, 0.2, 1) forwards; }
+@keyframes fieldFlash {
+  0% { background-color: rgba(6, 182, 212, 0.22); }
+  100% { background-color: transparent; }
+}
+.field-flash { animation: fieldFlash 1.15s ease-out forwards; }

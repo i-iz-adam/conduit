@@ -277,6 +277,65 @@ export interface ExecStarted { runId: string; label: string; argv: string[]; cwd
 export interface ExecOutput { runId: string; stream: "stdout" | "stderr" | "system"; text: string }
 export interface ExecFinished { runId: string; exitCode: number | null; timedOut: boolean; cancelled: boolean; durationMs: number; truncatedBytes: number; error: string | null }
 
+
+// ---- Slice 4: code indexer
+export interface IndexProject { dir: string; kind: string; name: string | null; manager: string | null; scripts: string[]; typescript: boolean; members: string[]; tags: string[] }
+export interface StackInfo { stacks: string[]; tags: string[]; projects: IndexProject[]; monorepo: boolean }
+export interface LangCount { language: string; files: number; chunks: number }
+export interface IndexRunStats { filesSeen: number; filesIndexed: number; filesUnchanged: number; filesTouched: number; filesRemoved: number; chunksWritten: number; bytesRead: number; locked: number; skipped: Record<string, number>; durationMs: number; cancelled: boolean; truncated: boolean }
+export interface IndexStatus {
+  scope: string; workspaceId: string; label: string; root: string;
+  totals: { files: number; chunks: number; bytes: number; languages: LangCount[]; pins: number };
+  lastRun: { finishedAt: number; durationMs: number; status: string; message: string; stats: IndexRunStats | null } | null;
+  job: { mode: "sync" | "rebuild"; phase: string; done: number; total: number; current: string } | null;
+  watcher: { state: string; message: string };
+  needsRebuild: boolean;
+  stack: StackInfo;
+  ignores: { exclude: string[]; include: string[]; builtin: string[] };
+}
+export interface IndexStatusView { status: IndexStatus; worktree: string | null }
+export interface SnippetSeg { text: string; hit: boolean }
+export interface SnippetLine { no: number; hit: boolean; segments: SnippetSeg[] }
+export interface IndexHit { chunkId: number; path: string; startLine: number; endLine: number; symbol: string; language: string; kind: "code" | "doc" | "path"; score: number; bm25: number; pinned: boolean; snippet: SnippetLine[] }
+export interface IndexSearchResult { hits: IndexHit[]; tookMs: number; candidates: number; note: string | null }
+export type IndexScope = "main" | "worktree";
+
+// ---------------------------------------------------------------- Reactive Card Engine (pre-Slice 5)
+// Rust owns card state (SQLite + DAG). The UI renders from these events and edits only through `ipc.card*`.
+
+export type CardStatus = "running" | "ready" | "error";
+export interface Binding { from: string; to: string }
+export interface Card {
+  id: string;
+  sessionId: string;
+  workspaceId: string | null;
+  /** Registry key (src/components/cards/registry.ts), e.g. "calendar.event", "code.diff", "tool.generic". */
+  kind: string;
+  title: string;
+  status: CardStatus;
+  /** An upstream card changed and this one was not synced automatically. */
+  stale: boolean;
+  /** Bumped whenever `data` changes. */
+  rev: number;
+  /** A small linked source node (a utility call that only exists because another tool consumed it). */
+  compact: boolean;
+  origin: "tool" | "user";
+  callId: string | null;
+  runId: string | null;
+  instanceId: string | null;
+  /** `data.args` = the editable inputs of the tool call; every other key is output. */
+  data: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface CardEdge { id: string; sessionId: string; from: string; to: string; relation: string; bindings: Binding[]; createdAt: number }
+export interface CardSnapshot { cards: Card[]; edges: CardEdge[] }
+export type CardReason = "create" | "source" | "edit" | "sync" | "stale" | "refresh";
+/** `card:upsert`. `origin` is the card whose edit caused a `sync`/`stale` change. */
+export interface CardUpsertEvent { card: Card; reason: CardReason; origin: string | null }
+/** `card:edge` (a CardEdge was added or removed). */
+export interface CardEdgeEvent { op: "add" | "remove"; edge: CardEdge }
+
 export const ipc = {
   bootstrap: () => invoke<BootstrapPayload>("bootstrap"),
   addWorkspace: (rootPath: string) => invoke<Workspace>("add_workspace", { rootPath }),
@@ -302,10 +361,27 @@ export const ipc = {
   chatCancel: (runId: string) => invoke<void>("chat_cancel", { runId }),
   chatReset: (sessionId: string) => invoke<void>("chat_reset", { sessionId }),
 
+  cardList: (sessionId: string) => invoke<CardSnapshot>("card_list", { sessionId }),
+  /** `patch` maps JSON pointers (e.g. "/args/start") to new values. Resolves with every card that changed. */
+  cardEdit: (id: string, patch: Record<string, unknown>) => invoke<Card[]>("card_edit", { id, patch }),
+  cardLink: (from: string, to: string, bindings?: Binding[]) => invoke<CardEdge>("card_link", { from, to, bindings }),
+  cardUnlink: (from: string, to: string) => invoke<void>("card_unlink", { from, to }),
+  cardClearStale: (id: string) => invoke<void>("card_clear_stale", { id }),
+  cardDismiss: (id: string) => invoke<void>("card_dismiss", { id }),
+  cardClear: (sessionId: string) => invoke<void>("card_clear", { sessionId }),
+
   worktreeList: () => invoke<WorktreeView[]>("worktree_list"),
   worktreeCreate: (issueNumber: number, base?: string) => invoke<WorktreeView>("worktree_create", { issueNumber, base }),
   worktreeRemove: (id: string, force: boolean, deleteBranch: boolean) => invoke<void>("worktree_remove", { id, force, deleteBranch }),
   worktreeUse: (id: string | null) => invoke<void>("worktree_use", { id }),
+  indexStatus: (scope: IndexScope) => invoke<IndexStatusView>("index_status", { scope }),
+  indexRebuild: (scope: IndexScope) => invoke<boolean>("index_rebuild", { scope }),
+  indexCancel: (scope: IndexScope) => invoke<boolean>("index_cancel", { scope }),
+  indexSearch: (query: string, scope: IndexScope, language?: string, pathPrefix?: string) =>
+    invoke<IndexSearchResult>("index_search", { query, limit: 25, language: language || null, pathPrefix: pathPrefix || null, scope }),
+  indexPin: (path: string, symbol: string | null) => invoke<void>("index_pin", { path, symbol }),
+  indexUnpin: (path: string, symbol: string | null) => invoke<void>("index_unpin", { path, symbol }),
+  indexSetIgnores: (exclude: string[], include: string[]) => invoke<void>("index_set_ignores", { exclude, include }),
   worktreeDiff: (id: string) => invoke<DiffSet>("worktree_diff", { id }),
   worktreeCommit: (id: string, message: string) => invoke<CommitInfo>("worktree_commit", { id, message }),
   verifyGetConfig: () => invoke<VerifyConfigView>("verify_get_config"),
@@ -322,6 +398,11 @@ export const ipc = {
 };
 
 export const events = {
+  onIndexProgress: (cb: (e: { scope: string; phase: string; done: number; total: number; current: string }) => void): Promise<UnlistenFn> => listen("index:progress", (e) => cb(e.payload as never)),
+  onIndexDone: (cb: () => void): Promise<UnlistenFn> => listen("index:done", () => cb()),
+  onIndexChanged: (cb: () => void): Promise<UnlistenFn> => listen("index:changed", () => cb()),
+  onIndexWatcher: (cb: () => void): Promise<UnlistenFn> => listen("index:watcher", () => cb()),
+  onIndexStack: (cb: () => void): Promise<UnlistenFn> => listen("index:stack", () => cb()),
   onPill: (cb: (p: RouterPill | null) => void): Promise<UnlistenFn> => listen<RouterPill | null>("router:pill", (e) => cb(e.payload)),
   onFailover: (cb: (e: FailoverEvent) => void): Promise<UnlistenFn> => listen<FailoverEvent>("router:failover", (e) => cb(e.payload)),
   onQuota: (cb: () => void): Promise<UnlistenFn> => listen("router:quota", () => cb()),
@@ -333,5 +414,9 @@ export const events = {
   onVerifyStarted: (cb: (e: { verifyId: string; steps: { id: string; name: string }[] }) => void): Promise<UnlistenFn> => listen("verify:started", (e) => cb(e.payload as never)),
   onVerifyStep: (cb: (e: { verifyId: string; step: StepResult }) => void): Promise<UnlistenFn> => listen("verify:step", (e) => cb(e.payload as never)),
   onVerifyFinished: (cb: (e: { report: VerifyReport }) => void): Promise<UnlistenFn> => listen("verify:finished", (e) => cb(e.payload as never)),
+  onCardUpsert: (cb: (e: CardUpsertEvent) => void): Promise<UnlistenFn> => listen<CardUpsertEvent>("card:upsert", (e) => cb(e.payload)),
+  onCardEdge: (cb: (e: CardEdgeEvent) => void): Promise<UnlistenFn> => listen<CardEdgeEvent>("card:edge", (e) => cb(e.payload)),
+  onCardRemove: (cb: (id: string) => void): Promise<UnlistenFn> => listen<{ id: string }>("card:remove", (e) => cb(e.payload.id)),
+  onCardCleared: (cb: (sessionId: string) => void): Promise<UnlistenFn> => listen<{ sessionId: string }>("card:cleared", (e) => cb(e.payload.sessionId)),
   onChat: (cb: (e: ChatEventPayload) => void): Promise<UnlistenFn> => listen<ChatEventPayload>("chat:event", (e) => cb(e.payload)),
 };

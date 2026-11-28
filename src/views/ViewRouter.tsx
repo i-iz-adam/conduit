@@ -3,6 +3,7 @@ import { VIEW_BY_ID, type ViewId } from "./registry";
 import { SettingsView } from "./SettingsView";
 import { WorkbenchView } from "./WorkbenchView";
 import { DirectorView } from "./DirectorView";
+import { MemoryView } from "./MemoryView";
 
 function Row({ k, v, ok }: { k: string; v: string; ok?: boolean }) {
   return (
@@ -56,8 +57,9 @@ export function ViewRouter() {
   const active = useApp((s) => s.activeView);
   if (active === "settings") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><SettingsView /></main>;
   if (active === "workbench") {
-    return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><WorkbenchView canvas={<Placeholder id="workbench" />} /></main>;
+    return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><WorkbenchView empty={<SystemCard />} /></main>;
   }
+  if (active === "memory") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><MemoryView /></main>;
   if (active === "director") return <main className="flex min-w-0 flex-1 overflow-hidden bg-obsidian"><DirectorView /></main>;
   return <main className="min-w-0 flex-1 overflow-auto bg-obsidian"><Placeholder id={active} /></main>;
 }

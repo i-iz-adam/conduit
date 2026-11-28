@@ -1,6 +1,8 @@
 //! Tauri command handlers. The WebView only ever receives plain data, never secrets.
 
+pub mod cards;
 pub mod chat;
+pub mod index;
 pub mod providers;
 pub mod worktree;
 
@@ -27,6 +29,8 @@ pub struct AppState {
     pub exec: Arc<crate::exec::ExecService>,
     pub approvals: Arc<crate::agent::approval::ApprovalHub>,
     pub gate: Arc<crate::verify::VerifyGate>,
+    pub index: Arc<crate::index::IndexService>,
+    pub cards: Arc<crate::cards::CardBus>,
 }
 
 /// Forwards backend events to the WebView.
@@ -99,13 +103,16 @@ pub fn bootstrap(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<Bo
 pub fn add_workspace(state: State<'_, AppState>, root_path: String) -> Result<Workspace, DbError> {
     let ws = state.db.add_workspace(&root_path)?;
     state.db.kv_set(KEY_ACTIVE_WORKSPACE, &ws.id)?;
+    index::kick_activate(&state);
     Ok(ws)
 }
 
 #[tauri::command]
 pub fn set_active_workspace(state: State<'_, AppState>, id: String) -> Result<(), DbError> {
     state.db.touch_workspace(&id)?;
-    state.db.kv_set(KEY_ACTIVE_WORKSPACE, &id)
+    state.db.kv_set(KEY_ACTIVE_WORKSPACE, &id)?;
+    index::kick_activate(&state);
+    Ok(())
 }
 
 pub(crate) type Runs = Arc<Mutex<HashMap<String, (String, tauri::async_runtime::JoinHandle<()>)>>>;

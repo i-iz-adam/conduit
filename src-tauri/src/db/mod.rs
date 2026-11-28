@@ -8,15 +8,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod cards;
+mod index_store;
 mod providers;
 mod worktrees;
+pub use index_store::{FileMeta, FileRow, IndexOp, IndexTotals, LangCount, RunRow, StoredChunk};
 pub use worktrees::WorktreeRow;
 pub use providers::{AccountRow, AuditEntry, ModelRow, NewAccount, NewModel};
 
 const SCHEMA_V1: &str = include_str!("schema.sql");
 const SCHEMA_V2: &str = include_str!("schema_v2.sql");
 const SCHEMA_V3: &str = include_str!("schema_v3.sql");
-const LATEST_VERSION: i64 = 3;
+const SCHEMA_V4: &str = include_str!("schema_v4.sql");
+const SCHEMA_V5: &str = include_str!("schema_v5.sql");
+const LATEST_VERSION: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -287,7 +292,7 @@ impl Database {
         let phrase = format!("\"{}\"", q.replace('"', "\"\""));
         let c = self.lock();
         let mut stmt = c.prepare(
-            "SELECT source_ref, path, snippet(code_fts, 3, '<mark>', '</mark>', '…', 16), bm25(code_fts)
+            "SELECT source_ref, path, snippet(code_fts, 4, '<mark>', '</mark>', '…', 16), bm25(code_fts)
              FROM code_fts
              WHERE code_fts MATCH ?1 AND workspace_id = ?2
              ORDER BY bm25(code_fts) LIMIT ?3",
@@ -308,13 +313,14 @@ const WORKSPACE_SELECT_BY_PATH: &str = "SELECT id, name, root_path, default_bran
 
 fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
     let stack_json: String = r.get(5)?;
+    let stack = crate::exec::stack::StackInfo::from_json(&stack_json);
     Ok(Workspace {
         id: r.get(0)?,
         name: r.get(1)?,
         root_path: r.get(2)?,
         default_branch: r.get(3)?,
         is_self_dev: r.get::<_, i64>(4)? != 0,
-        stack: serde_json::from_str(&stack_json).unwrap_or_default(),
+        stack: stack.stacks.iter().cloned().chain(stack.tags.iter().cloned()).collect(),
         last_opened_at: r.get(6)?,
     })
 }
@@ -370,7 +376,19 @@ fn migrate(conn: &mut Connection) -> DbResult<()> {
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
-    debug_assert_eq!(LATEST_VERSION, 3);
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V4)?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V5)?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    debug_assert_eq!(LATEST_VERSION, 5);
     Ok(())
 }
 
@@ -389,7 +407,7 @@ mod tests {
         let info = db().info().unwrap();
         assert!(info.fts5, "bundled SQLite must have FTS5");
         assert!(info.trigram);
-        assert_eq!(info.schema_version, 3);
+        assert_eq!(info.schema_version, 5);
     }
 
     #[test]
@@ -405,7 +423,7 @@ mod tests {
         conn.execute("INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count, capabilities_json, roles_json, priority) VALUES ('m2','o','auto-local','Local model','unlimited',0,'{}','[]',50)", []).unwrap();
         migrate(&mut conn).unwrap();
         let db = Database { conn: Mutex::new(conn) };
-        assert_eq!(db.info().unwrap().schema_version, 3);
+        assert_eq!(db.info().unwrap().schema_version, 5);
         let seeds: Vec<Option<String>> = db.list_accounts().unwrap().into_iter().map(|a| a.seed_id).collect();
         assert_eq!(seeds, [Some("gemini-free".into()), Some("ollama-local".into())]);
         assert!(db.list_models().unwrap().is_empty(), "stale unused placeholder models are dropped");
@@ -413,6 +431,73 @@ mod tests {
         crate::router::seed::seed_defaults(&db).unwrap();
         assert_eq!(db.list_accounts().unwrap().iter().filter(|a| a.kind == "gemini").count(), 1);
         assert!(db.find_model("g", "gemini-3.5-flash").unwrap().is_some());
+    }
+
+    #[test]
+    fn slice3_database_upgrades_to_v4_and_flags_a_rebuild_when_it_had_indexed_code() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (sql, v) in [(SCHEMA_V1, 1), (SCHEMA_V2, 2), (SCHEMA_V3, 3)] {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+        conn.execute("INSERT INTO workspaces (id, name, root_path, created_at, last_opened_at, stack_json) VALUES ('w1','conduit','/dev/conduit',1,1,'[\"rust\",\"ts\"]')", []).unwrap();
+        conn.execute("INSERT INTO code_fts (workspace_id, source_ref, path, content) VALUES ('w1','src/a.rs','src/a.rs','fn legacy_row() {}')", []).unwrap();
+        conn.execute("INSERT INTO memory_fts (workspace_id, bucket, source_ref, instance_id, title, content) VALUES ('w1','chat','c1','','t','chat memory survives')", []).unwrap();
+        conn.execute("INSERT INTO kv (key, value) VALUES ('keep','me')", []).unwrap();
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.info().unwrap().schema_version, 5);
+        // Existing data survives, the old stack array still reads, and a rebuild is flagged.
+        assert_eq!(db.kv_get("keep").unwrap().as_deref(), Some("me"));
+        assert_eq!(db.kv_get("index.needs_rebuild").unwrap().as_deref(), Some("1"));
+        assert_eq!(db.list_workspaces().unwrap()[0].stack, ["rust", "ts"]);
+        assert_eq!(db.search_memory("w1", "survives", None, 5).unwrap().len(), 1);
+        // New shape: symbol column, scope-aware tables, and the old demo rows are gone.
+        db.lock().execute("INSERT INTO code_fts (rowid, workspace_id, source_ref, path, symbol, content) VALUES (1,'w1','a','a','fn x','body')", []).unwrap();
+        assert!(db.search_code("w1", "legacy_row", 5).unwrap().is_empty());
+        for t in ["indexed_files", "file_chunks", "index_pins", "index_runs"] {
+            db.lock().prepare(&format!("SELECT * FROM {t}")).unwrap_or_else(|e| panic!("{t}: {e}"));
+        }
+        db.index_pin("w1", "a.rs", "").unwrap();
+        db.lock().execute("DELETE FROM workspaces WHERE id = 'w1'", []).unwrap();
+        assert!(db.index_pins("w1").unwrap().is_empty(), "pins cascade with the workspace");
+    }
+
+    #[test]
+    fn v4_database_upgrades_to_v5_with_card_tables_that_cascade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (sql, v) in [(SCHEMA_V1, 1), (SCHEMA_V2, 2), (SCHEMA_V3, 3), (SCHEMA_V4, 4)] {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+        conn.execute("INSERT INTO kv (key, value) VALUES ('keep','me')", []).unwrap();
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.info().unwrap().schema_version, 5);
+        assert_eq!(db.kv_get("keep").unwrap().as_deref(), Some("me"));
+        let ins = |id: &str| db.lock().execute("INSERT INTO cards (id, session_id, kind, title, created_at, updated_at) VALUES (?1,'s','k','t',1,1)", [id]).unwrap();
+        ins("a");
+        ins("b");
+        db.lock().execute("INSERT INTO card_edges (id, session_id, from_card, to_card, created_at) VALUES ('a>b','s','a','b',1)", []).unwrap();
+        assert!(db.lock().execute("INSERT INTO card_edges (id, session_id, from_card, to_card, created_at) VALUES ('a>a','s','a','a',1)", []).is_err(), "self loops are rejected by the schema");
+        db.lock().execute("DELETE FROM cards WHERE id='a'", []).unwrap();
+        let n: i64 = db.lock().query_row("SELECT COUNT(*) FROM card_edges", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "edges cascade with their card");
+    }
+
+    #[test]
+    fn a_v3_database_without_indexed_code_is_not_flagged() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (sql, v) in [(SCHEMA_V1, 1), (SCHEMA_V2, 2), (SCHEMA_V3, 3)] {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.kv_get("index.needs_rebuild").unwrap(), None);
     }
 
     #[test]
@@ -429,7 +514,7 @@ mod tests {
         assert!(old.contains("&&"), "precondition: the Slice 2 default was a shell string");
         migrate(&mut conn).unwrap();
         let db = Database { conn: Mutex::new(conn) };
-        assert_eq!(db.info().unwrap().schema_version, 3);
+        assert_eq!(db.info().unwrap().schema_version, 5);
         let ws = db.list_workspaces().unwrap();
         assert_eq!((ws.len(), ws[0].name.as_str()), (1, "conduit"), "existing workspaces survive");
         let c = db.get_verify_config("w1").unwrap();

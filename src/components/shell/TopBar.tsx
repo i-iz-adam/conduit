@@ -1,3 +1,4 @@
+import { useIndexer } from "../../stores/indexer";
 import { Play } from "lucide-react";
 import { useApp } from "../../stores/app";
 import { VIEW_BY_ID } from "../../views/registry";
@@ -8,6 +9,8 @@ import { WindowControls } from "./WindowControls";
 
 export function TopBar() {
   const view = useApp((s) => VIEW_BY_ID[s.activeView]);
+  const mode = useApp((s) => s.workbenchMode);
+  const title = view.id === "workbench" && mode === "github" ? "Workbench — GitHub Self-Dev" : view.title;
   const pill = useApp((s) => s.info?.routerPill ?? null);
   const profile = useApp((s) => s.info?.profile ?? "default");
   const setView = useApp((s) => s.setView);
@@ -15,7 +18,8 @@ export function TopBar() {
   // Live actions: Settings (simulate 429) and Director (run verification). Others arrive with their slices.
   const runVerify = useWorktrees((s) => s.runVerify);
   const canVerify = useWorktrees((s) => !!s.selectedId && !s.verifying);
-  const onAction = view.id === "settings" ? () => void simulate429() : view.id === "director" && canVerify ? () => void runVerify(false) : undefined;
+  const rebuildIndex = useIndexer((s) => s.rebuild);
+  const onAction = view.id === "memory" ? () => void rebuildIndex() : view.id === "settings" ? () => void simulate429() : view.id === "director" && canVerify ? () => void runVerify(false) : undefined;
 
   const pillText = pill
     ? `Auto: ${pill.label} (${pill.tier === "free" ? "Free" : pill.tier === "local" ? "Local" : pill.tier})` +
@@ -29,7 +33,7 @@ export function TopBar() {
         <div className="h-4 w-px shrink-0 bg-borderline" />
         <WorkspaceSwitcher />
         <span data-tauri-drag-region className="hidden text-xs text-slate-600 lg:inline">/</span>
-        <span data-tauri-drag-region className="hidden truncate text-xs font-medium text-slate-300 lg:inline">{view.title}</span>
+        <span data-tauri-drag-region className="hidden truncate text-xs font-medium text-slate-300 lg:inline">{title}</span>
         {/* Empty space is the main drag handle; drag only fires on the element carrying the attribute. */}
         <div data-tauri-drag-region className="h-full min-w-6 flex-1" />
       </div>

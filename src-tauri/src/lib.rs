@@ -1,8 +1,10 @@
 pub mod agent;
+pub mod cards;
 pub mod db;
 pub mod events;
 pub mod exec;
 pub mod git;
+pub mod index;
 pub mod ipc;
 pub mod router;
 pub mod scope;
@@ -42,7 +44,9 @@ pub fn run() {
             let exec = Arc::new(exec::ExecService::new(events.clone(), Some(dir.join("cargo-target"))));
             let approvals = Arc::new(agent::approval::ApprovalHub::new(events.clone()));
             let gate = Arc::new(verify::VerifyGate::new());
-            let tools = agent::tools::registry_with(agent::tools::ToolDeps { db: database.clone(), exec: exec.clone(), gate: gate.clone(), sink: events.clone() });
+            let index = Arc::new(index::IndexService::new(database.clone(), events.clone()));
+            let tools = agent::tools::registry_with(agent::tools::ToolDeps { db: database.clone(), exec: exec.clone(), gate: gate.clone(), sink: events.clone(), index: index.clone() });
+            let cards = Arc::new(cards::CardBus::new(database.clone(), events.clone()));
             let router = Arc::new(router::Router::new(
                 database.clone(),
                 vault.clone(),
@@ -61,7 +65,11 @@ pub fn run() {
                 exec,
                 approvals,
                 gate,
+                index: index.clone(),
+                cards,
             });
+            // Resume indexing and watching for the workspace that was open last time.
+            ipc::index::activate_stored(index, app.state::<ipc::AppState>().db.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -103,6 +111,20 @@ pub fn run() {
             ipc::worktree::policy_get,
             ipc::worktree::policy_set,
             ipc::worktree::audit_recent,
+            ipc::index::index_status,
+            ipc::index::index_rebuild,
+            ipc::index::index_cancel,
+            ipc::index::index_search,
+            ipc::index::index_pin,
+            ipc::index::index_unpin,
+            ipc::index::index_set_ignores,
+            ipc::cards::card_list,
+            ipc::cards::card_edit,
+            ipc::cards::card_link,
+            ipc::cards::card_unlink,
+            ipc::cards::card_clear_stale,
+            ipc::cards::card_dismiss,
+            ipc::cards::card_clear,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Conduit");

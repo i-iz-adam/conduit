@@ -3,6 +3,11 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ipc, type BootstrapPayload, type RouterPill, type Workspace } from "../lib/ipc";
 import type { ViewId } from "../views/registry";
 
+export type WorkbenchMode = "ops" | "github";
+
+const CG_KEY = "conduit.contextGraphOpen";
+const readOpen = () => { try { return localStorage.getItem(CG_KEY) !== "0"; } catch { return true; } };
+
 interface AppState {
   ready: boolean;
   error: string | null;
@@ -10,9 +15,13 @@ interface AppState {
   info: BootstrapPayload | null;
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
+  workbenchMode: WorkbenchMode;
+  contextGraphOpen: boolean;
 
   init: () => Promise<void>;
   setView: (v: ViewId) => void;
+  setWorkbenchMode: (m: WorkbenchMode) => void;
+  toggleContextGraph: () => void;
   setPill: (p: RouterPill | null) => void;
   selectWorkspace: (id: string) => Promise<void>;
   openFolderAsWorkspace: () => Promise<void>;
@@ -27,6 +36,8 @@ export const useApp = create<AppState>((set, get) => ({
   info: null,
   workspaces: [],
   activeWorkspaceId: null,
+  workbenchMode: "ops",
+  contextGraphOpen: readOpen(),
 
   init: async () => {
     try {
@@ -44,6 +55,12 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setView: (activeView) => set({ activeView }),
+  setWorkbenchMode: (workbenchMode) => set({ workbenchMode }),
+  toggleContextGraph: () =>
+    set((s) => {
+      try { localStorage.setItem(CG_KEY, s.contextGraphOpen ? "0" : "1"); } catch { /* storage unavailable: just not remembered */ }
+      return { contextGraphOpen: !s.contextGraphOpen };
+    }),
 
   setPill: (routerPill) => set((s) => (s.info ? { info: { ...s.info, routerPill } } : s)),
 

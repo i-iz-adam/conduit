@@ -4,12 +4,58 @@ import { useRouter } from "../../stores/router";
 import type { AutoMode } from "../../lib/ipc";
 import { useWorktrees } from "../../stores/worktrees";
 import { useApp, useActiveWorkspace } from "../../stores/app";
+import { useCards } from "../../stores/cards";
+import { lensOfKind } from "../cards/registry";
+import { Markdown } from "./Markdown";
 
 const MODES: { id: AutoMode; label: string }[] = [
   { id: "fast", label: "Fast" },
   { id: "coding", label: "Coding" },
   { id: "reasoning", label: "Reasoning" },
 ];
+
+
+/**
+ * A tool call stays one compact line in the Conductor (click to expand the output). If the call became a Workbench
+ * card, a chip jumps to it; read-only utilities only get one when a later tool consumed their output.
+ */
+function ToolLine({ item }: { item: Extract<ChatItem, { kind: "tool" }> }) {
+  const [open, setOpen] = useState(false);
+  const card = useCards((s) => Object.values(s.cards).find((c) => c.callId === item.callId));
+  const highlight = useCards((s) => s.highlight);
+  const setMode = useApp((s) => s.setWorkbenchMode);
+  const showOutput = open || item.status === "error";
+  const goToCard = () => {
+    if (!card) return;
+    setMode(lensOfKind(card.kind) === "github" ? "github" : "ops");
+    // Wait a frame in case the mode switch has to mount the card first.
+    requestAnimationFrame(() => {
+      highlight(card.id);
+      document.querySelector(`[data-card-id="${CSS.escape(card.id)}"]`)?.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+    });
+  };
+  return (
+    <div className="toast-enter rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-2.5 py-1.5 text-xs">
+      <div className="flex items-center gap-2 font-mono text-[11px] text-cyan-300">
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.status === "running" ? "animate-pulse bg-amber-400" : item.status === "ok" ? "bg-emerald-400" : "bg-rose-400"}`} />
+        <button onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 items-center gap-2 text-left" title="Show or hide the output">
+          <span className="shrink-0">{item.name}</span>
+          <span className="truncate text-cyan-300/50">{item.args}</span>
+        </button>
+        {card && <button onClick={goToCard} className="shrink-0 rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[9px] text-indigo-300 hover:bg-indigo-500/30" title="Show this result on the Workbench">card →</button>}
+        {item.approval && (
+          <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] uppercase ${
+            item.approval === "waiting" ? "animate-pulse border-amber-500/30 bg-amber-500/15 text-amber-300"
+            : item.approval === "approved" ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+            : "border-rose-500/30 bg-rose-500/15 text-rose-300"}`}>
+            {item.approval === "waiting" ? "awaiting approval" : item.approval}
+          </span>
+        )}
+      </div>
+      {showOutput && item.output && <div className="mt-1 max-h-48 select-text overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-slate-300">{item.output}</div>}
+    </div>
+  );
+}
 
 function Bubble({ item }: { item: ChatItem }) {
   const base = "toast-enter rounded-xl p-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words select-text";
@@ -18,8 +64,8 @@ function Bubble({ item }: { item: ChatItem }) {
       return <div className={`${base} border bg-surface text-slate-100`}>{item.text}</div>;
     case "assistant":
       return (
-        <div className={`${base} border border-indigo-500/20 bg-indigo-500/10 text-indigo-200`}>
-          {item.text}
+        <div className="toast-enter select-text break-words rounded-xl border border-indigo-500/20 bg-indigo-500/10 p-2.5 text-xs leading-relaxed text-indigo-200">
+          <Markdown text={item.text} />
           {item.streaming && <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-indigo-300 align-middle" />}
           {item.model && (
             <div className="mt-1.5 font-mono text-[9px] text-indigo-300/60">
@@ -30,24 +76,7 @@ function Bubble({ item }: { item: ChatItem }) {
         </div>
       );
     case "tool":
-      return (
-        <div className="toast-enter rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-xs">
-          <div className="flex items-center gap-2 font-mono text-[11px] text-cyan-300">
-            <span className={`h-1.5 w-1.5 rounded-full ${item.status === "running" ? "animate-pulse bg-amber-400" : item.status === "ok" ? "bg-emerald-400" : "bg-rose-400"}`} />
-            {item.name}
-            <span className="truncate text-cyan-300/60">{item.args}</span>
-            {item.approval && (
-              <span className={`ml-auto shrink-0 rounded border px-1.5 py-0.5 text-[9px] uppercase ${
-                item.approval === "waiting" ? "animate-pulse border-amber-500/30 bg-amber-500/15 text-amber-300"
-                : item.approval === "approved" ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
-                : "border-rose-500/30 bg-rose-500/15 text-rose-300"}`}>
-                {item.approval === "waiting" ? "awaiting approval" : item.approval}
-              </span>
-            )}
-          </div>
-          {item.output && <div className="mt-1 select-text whitespace-pre-wrap break-words font-mono text-[11px] text-slate-300">{item.output}</div>}
-        </div>
-      );
+      return <ToolLine item={item} />;
     case "error":
       return <div className={`${base} border border-rose-500/30 bg-rose-500/10 text-rose-300`}>{item.text}</div>;
     case "note":
@@ -103,19 +132,6 @@ export function ChatPanel() {
 
       <ScopeChip />
 
-      <div className="flex shrink-0 items-center gap-1.5 border-b px-3.5 py-2">
-        {MODES.map((m) => (
-          <button
-            key={m.id}
-            onClick={() => setMode(m.id)}
-            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${mode === m.id ? "border border-indigo-500/30 bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-white"}`}
-          >
-            {m.label}
-          </button>
-        ))}
-        <button onClick={() => void reset()} className="ml-auto text-[10px] text-slate-500 hover:text-slate-200" title="Clear this conversation">Clear</button>
-      </div>
-
       <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3.5">
         {items.length === 0 && (
           <div className="rounded-xl border border-dashed p-3 text-[11px] leading-relaxed text-slate-500">
@@ -128,22 +144,40 @@ export function ChatPanel() {
         <div ref={endRef} />
       </div>
 
-      <form onSubmit={submit} className="flex shrink-0 items-center gap-2 border-t bg-obsidian/80 p-3">
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Message Conductor…"
-          className="flex-1 rounded-xl border bg-slatecard px-3 py-2 text-xs text-slate-100 outline-none placeholder:text-slate-500 focus:border-indigo-500/60"
-        />
-        {running ? (
-          <button type="button" onClick={() => void cancel()} className="rounded-xl bg-rose-500/20 p-2 text-rose-300 transition-colors hover:bg-rose-500 hover:text-white" title="Stop">
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
-          </button>
-        ) : (
-          <button type="submit" className="rounded-xl bg-indigo-500/20 p-2 text-indigo-300 transition-colors hover:bg-indigo-500 hover:text-white" title="Send">
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></svg>
-          </button>
-        )}
+      <form onSubmit={submit} className="shrink-0 border-t bg-obsidian/80 p-3">
+        <div className="flex items-center gap-2">
+          <input
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder="Message Conductor…"
+            className="flex-1 rounded-xl border bg-slatecard px-3 py-2 text-xs text-slate-100 outline-none placeholder:text-slate-500 focus:border-indigo-500/60"
+          />
+          {running ? (
+            <button type="button" onClick={() => void cancel()} className="rounded-xl bg-rose-500/20 p-2 text-rose-300 transition-colors hover:bg-rose-500 hover:text-white" title="Stop">
+              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+            </button>
+          ) : (
+            <button type="submit" className="rounded-xl bg-indigo-500/20 p-2 text-indigo-300 transition-colors hover:bg-indigo-500 hover:text-white" title="Send">
+              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></svg>
+            </button>
+          )}
+        </div>
+        {/* Router tier pills live with the input they affect. */}
+        <div className="mt-2 flex items-center gap-1.5">
+          {MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setMode(m.id)}
+              aria-pressed={mode === m.id}
+              title={`Auto: ${m.label}`}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${mode === m.id ? "border border-indigo-500/30 bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-white"}`}
+            >
+              {m.label}
+            </button>
+          ))}
+          <button type="button" onClick={() => void reset()} className="ml-auto text-[10px] text-slate-500 hover:text-slate-200" title="Clear this conversation and its Workbench cards">Clear</button>
+        </div>
       </form>
     </section>
   );
