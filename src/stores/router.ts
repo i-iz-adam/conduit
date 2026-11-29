@@ -13,6 +13,13 @@ interface RouterStore {
   setMode: (m: AutoMode) => void;
   setStrategy: (s: Strategy) => Promise<void>;
   setAllowPaid: (v: boolean) => Promise<void>;
+  /** Chat uses exactly this model (null = back to Auto). */
+  setPin: (accountId: string | null, modelId: string | null) => Promise<void>;
+  setFallbackModel: (accountId: string | null, modelId: string | null) => Promise<void>;
+  setPinFallback: (on: boolean) => Promise<void>;
+  setPinPipeline: (on: boolean) => Promise<void>;
+  /** Bumps whenever a provider's model list changes, so open pickers reload. */
+  catalogTick: number;
   simulate429: () => Promise<void>;
   clearCooldowns: () => Promise<void>;
 }
@@ -24,6 +31,7 @@ export const useRouter = create<RouterStore>((set, get) => ({
   fetchedAt: Date.now(),
   loading: false,
   mode: "fast",
+  catalogTick: 0,
 
   refresh: async () => {
     try {
@@ -48,6 +56,42 @@ export const useRouter = create<RouterStore>((set, get) => ({
   setAllowPaid: async (v) => {
     try {
       await ipc.routerSetAllowPaid(v);
+      await get().refresh();
+    } catch (e) {
+      useToasts.getState().push(err(e), "rose");
+    }
+  },
+
+  setPin: async (accountId, modelId) => {
+    try {
+      await ipc.routerSetPin(accountId, modelId);
+      await get().refresh();
+    } catch (e) {
+      useToasts.getState().push(err(e), "rose");
+    }
+  },
+
+  setFallbackModel: async (accountId, modelId) => {
+    try {
+      await ipc.routerSetFallbackModel(accountId, modelId);
+      await get().refresh();
+    } catch (e) {
+      useToasts.getState().push(err(e), "rose");
+    }
+  },
+
+  setPinFallback: async (on) => {
+    try {
+      await ipc.routerSetPinFallback(on);
+      await get().refresh();
+    } catch (e) {
+      useToasts.getState().push(err(e), "rose");
+    }
+  },
+
+  setPinPipeline: async (on) => {
+    try {
+      await ipc.routerSetPinPipeline(on);
       await get().refresh();
     } catch (e) {
       useToasts.getState().push(err(e), "rose");
@@ -83,6 +127,12 @@ export async function startRouterEvents(): Promise<() => void> {
       void useRouter.getState().refresh();
     }),
     events.onQuota(() => void useRouter.getState().refresh()),
+    events.onModels((m) => {
+      useRouter.setState((s) => ({ catalogTick: s.catalogTick + 1 }));
+      void useRouter.getState().refresh();
+      if (!m.ok && m.error) useToasts.getState().push(`Model list failed: ${m.error}`, "amber");
+    }),
+    events.onFallback((f) => useToasts.getState().push(`Free options exhausted: using fallback ${f.account} / ${f.model}`, "amber")),
     events.onFailover((f) => {
       const to = f.to ? `${f.to.account} / ${f.to.model}` : "no fallback available";
       const why = f.reason === "rate_limited" ? "429" : f.reason === "auth" ? "Auth error" : "Error";

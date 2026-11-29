@@ -86,6 +86,8 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
     if let Some(root) = &ctx.root {
         state.gate.reset(root);
     }
+    // A model picked in the model picker overrides Auto for this run.
+    let pin = state.router.pin();
     let wt_prompt = wt_row.as_ref().map(|r| (r.path.clone(), r.branch.clone()));
 
     let mut history = {
@@ -108,7 +110,7 @@ pub fn chat_send(app: AppHandle, state: State<'_, AppState>, session_id: String,
         let emit = move |ev: AgentEvent| {
             let _ = emit_app.emit("chat:event", json!({"runId": r2, "sessionId": s2, "event": ev}));
         };
-        let cfg = AgentConfig { mode, approver: Some(approver), policy: Some(policy), audit: Some(audit), cards: Some(card_scope), ..Default::default() };
+        let cfg = AgentConfig { mode, pin, approver: Some(approver), policy: Some(policy), audit: Some(audit), cards: Some(card_scope), ..Default::default() };
         if let Ok(out) = run_agent(router.as_ref(), &tools, &cfg, history, &ctx, &emit).await {
             // Persist the transcript without the system prompt.
             let mut msgs = out.messages;

@@ -37,6 +37,10 @@ pub struct ModelRow {
     pub quality: i64,
     pub verified: bool,
     pub source_note: String,
+    /// False once a live fetch stopped listing the model (retired upstream).
+    pub available: bool,
+    /// Typed in or pinned by id: a provider's listing never marks it unavailable.
+    pub manual: bool,
     pub quota: QuotaRow,
 }
 
@@ -82,7 +86,7 @@ pub struct AuditEntry {
 
 const ACCOUNT_COLS: &str = "id, kind, label, tier, keyring_key, base_url, is_custom, enabled, seed_id, notes, created_at";
 const MODEL_COLS: &str = "id, account_id, model_id, display_name, enabled, capabilities_json, roles_json, priority, quality, verified, source_note, \
-     window_type, used_count, limit_count, reset_at, window_start, cooldown_until, safety_cap_pct, rpm_limit, tpm_limit, minute_start, minute_requests, minute_tokens";
+     window_type, used_count, limit_count, reset_at, window_start, cooldown_until, safety_cap_pct, rpm_limit, tpm_limit, minute_start, minute_requests, minute_tokens, available, manual";
 
 fn row_to_account(r: &Row<'_>) -> rusqlite::Result<AccountRow> {
     Ok(AccountRow {
@@ -132,6 +136,8 @@ fn row_to_model(r: &Row<'_>) -> rusqlite::Result<ModelRow> {
         quality: r.get(8)?,
         verified: r.get::<_, i64>(9)? != 0,
         source_note: r.get(10)?,
+        available: r.get::<_, i64>(23)? != 0,
+        manual: r.get::<_, i64>(24)? != 0,
         quota,
     })
 }
@@ -246,6 +252,23 @@ impl Database {
         if n == 0 {
             return Err(DbError::Invalid(format!("unknown model: {id}")));
         }
+        Ok(())
+    }
+
+    pub fn set_model_available(&self, id: &str, available: bool) -> DbResult<()> {
+        self.lock().execute("UPDATE model_quotas SET available=?2 WHERE id=?1", params![id, available as i64])?;
+        Ok(())
+    }
+
+    pub fn set_model_manual(&self, id: &str, manual: bool) -> DbResult<()> {
+        self.lock().execute("UPDATE model_quotas SET manual=?2 WHERE id=?1", params![id, manual as i64])?;
+        Ok(())
+    }
+
+    /// Refreshes what a live fetch learned about a row without touching limits, priority or the enabled flag.
+    pub fn set_model_capabilities(&self, id: &str, tools: bool, vision: bool, context: i64) -> DbResult<()> {
+        let caps = serde_json::json!({"tools": tools, "vision": vision, "context": context}).to_string();
+        self.lock().execute("UPDATE model_quotas SET capabilities_json=?2 WHERE id=?1", params![id, caps])?;
         Ok(())
     }
 

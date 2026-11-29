@@ -7,6 +7,7 @@ import { useApp, useActiveWorkspace } from "../../stores/app";
 import { useCards } from "../../stores/cards";
 import { lensOfKind } from "../cards/registry";
 import { Markdown } from "./Markdown";
+import { ModelBrowser } from "../settings/ModelBrowser";
 
 const MODES: { id: AutoMode; label: string }[] = [
   { id: "fast", label: "Fast" },
@@ -109,6 +110,9 @@ export function ChatPanel() {
   const { items, running, send, cancel, reset } = useChat();
   const { mode, setMode } = useRouter();
   const pillExists = useRouter((s) => !!s.state?.pill);
+  const pin = useRouter((s) => s.state?.pin ?? null);
+  const setPin = useRouter((s) => s.setPin);
+  const [picking, setPicking] = useState(false);
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -163,15 +167,24 @@ export function ChatPanel() {
           )}
         </div>
         {/* Router tier pills live with the input they affect. */}
-        <div className="mt-2 flex items-center gap-1.5">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setPicking(true)}
+            title={pin ? `Chat is using ${pin.accountLabel} / ${pin.label}. Click to change.` : "Choose a specific model instead of Auto"}
+            className={`max-w-[11rem] truncate rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${pin ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-200" : "text-slate-400 hover:text-white"}`}
+          >
+            {pin ? pin.label : "Model…"}
+          </button>
+          {pin && <button type="button" onClick={() => void setPin(null, null)} className="rounded-lg px-1.5 py-1 text-[11px] text-slate-500 hover:text-white" title="Back to Auto">✕</button>}
           {MODES.map((m) => (
             <button
               key={m.id}
               type="button"
               onClick={() => setMode(m.id)}
-              aria-pressed={mode === m.id}
-              title={`Auto: ${m.label}`}
-              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${mode === m.id ? "border border-indigo-500/30 bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-white"}`}
+              aria-pressed={!pin && mode === m.id}
+              title={pin ? "A model is chosen: these apply again when you go back to Auto, or if it fails over" : `Auto: ${m.label}`}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${pin ? "text-slate-600 hover:text-slate-300" : mode === m.id ? "border border-indigo-500/30 bg-indigo-500/20 text-indigo-300" : "text-slate-400 hover:text-white"}`}
             >
               {m.label}
             </button>
@@ -179,6 +192,7 @@ export function ChatPanel() {
           <button type="button" onClick={() => void reset()} className="ml-auto text-[10px] text-slate-500 hover:text-slate-200" title="Clear this conversation and its Workbench cards">Clear</button>
         </div>
       </form>
+      {picking && <ModelBrowser mode="pin" onClose={() => setPicking(false)} />}
     </section>
   );
 }

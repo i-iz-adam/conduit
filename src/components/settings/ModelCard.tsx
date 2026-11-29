@@ -8,6 +8,7 @@ const BADGE: Record<string, string> = {
   capped: "bg-amber-500/20 text-amber-300",
   nokey: "bg-white/5 text-slate-500",
   disabled: "bg-white/5 text-slate-500",
+  unavailable: "bg-white/5 text-slate-500",
 };
 
 export function ModelCard({ m, priority, elapsed, onEdit, onToggle }: {
@@ -28,8 +29,9 @@ export function ModelCard({ m, priority, elapsed, onEdit, onToggle }: {
     status === "cooldown" ? `429 COOLDOWN${cooldown ? ` · ${fmtDuration(cooldown)}` : ""}`
     : status === "capped" ? "AT 90% CAP"
     : status === "nokey" ? "NO KEY"
+    : status === "unavailable" ? "NOT LISTED"
     : status.toUpperCase();
-  const dim = status === "disabled" || status === "nokey";
+  const dim = status === "disabled" || status === "nokey" || status === "unavailable";
 
   return (
     <div className={`space-y-2.5 rounded-2xl border bg-slatecard p-4 ${status === "active" ? "border-cyan-400/60 shadow-lg shadow-cyan-500/10" : ""} ${dim ? "opacity-60" : ""}`}>

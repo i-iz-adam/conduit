@@ -3,6 +3,9 @@
 
 use super::{AppState, CmdResult};
 use crate::db::{NewAccount, NewModel};
+use crate::router::catalog::{CatalogView, RefreshReport};
+use crate::router::pin::Pin;
+use crate::router::presets::{Preset, PRESETS};
 use crate::router::providers::TestReport;
 use crate::router::quota::WindowType;
 use crate::router::select::{AutoMode, Strategy};
@@ -38,6 +41,8 @@ pub struct NewProviderInput {
     pub tier: String,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    /// Optional: models normally come from the provider's live list. Ids given here are added by hand.
+    #[serde(default)]
     pub models: Vec<NewModelInput>,
 }
 
@@ -68,9 +73,6 @@ pub fn provider_add(state: State<'_, AppState>, input: NewProviderInput) -> CmdR
     let label = input.label.trim();
     if label.is_empty() {
         return Err("give the provider a name".into());
-    }
-    if input.models.is_empty() {
-        return Err("add at least one model id".into());
     }
     let base_url = input.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
     if matches!(input.kind.as_str(), "openai_compat" | "ollama") {
@@ -136,7 +138,78 @@ pub fn provider_add(state: State<'_, AppState>, input: NewProviderInput) -> CmdR
         })?;
     }
     state.router.emit_pill();
+    // Fetch the provider's live model list in the background; the UI refreshes when `router:models` arrives.
+    spawn_refresh(&state, acct.id.clone());
     Ok(acct.id)
+}
+
+/// Fire-and-forget live model fetch. Failures are recorded on the account and shown in the UI, not thrown.
+fn spawn_refresh(state: &AppState, account_id: String) {
+    let router = state.router.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = router.refresh_catalog(&account_id, true).await;
+    });
+}
+
+#[tauri::command]
+pub fn provider_presets() -> Vec<Preset> {
+    PRESETS.to_vec()
+}
+
+#[tauri::command]
+pub async fn provider_refresh_models(state: State<'_, AppState>, account_id: String, force: Option<bool>) -> CmdResult<RefreshReport> {
+    Ok(state.router.refresh_catalog(&account_id, force.unwrap_or(true)).await?)
+}
+
+#[tauri::command]
+pub async fn provider_refresh_all(state: State<'_, AppState>) -> CmdResult<Vec<RefreshReport>> {
+    let router = state.router.clone();
+    let mut out = Vec::new();
+    for a in router.db().list_accounts()?.into_iter().filter(|a| a.enabled && a.kind != "mock") {
+        out.push(router.refresh_catalog(&a.id, true).await?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn router_catalog(state: State<'_, AppState>, account_id: String) -> CmdResult<CatalogView> {
+    Ok(state.router.catalog_view(&account_id)?)
+}
+
+/// Adds a model to (or removes it from) Auto rotation. Works for any model in the live list, or one typed by id.
+#[tauri::command]
+pub fn model_set_in_auto(state: State<'_, AppState>, account_id: String, model_id: String, on: bool) -> CmdResult<()> {
+    Ok(state.router.set_in_auto(&account_id, model_id.trim(), on)?)
+}
+
+fn pin_from(account_id: Option<String>, model_id: Option<String>) -> CmdResult<Option<Pin>> {
+    match (account_id, model_id.map(|m| m.trim().to_string())) {
+        (Some(a), Some(m)) if !a.is_empty() && !m.is_empty() => Ok(Some(Pin { account_id: a, model_id: m })),
+        (None, None) => Ok(None),
+        _ => Err("choose both a provider and a model, or neither to clear".into()),
+    }
+}
+
+/// Chat uses exactly this model instead of Auto. Pass nothing to go back to Auto.
+#[tauri::command]
+pub fn router_set_pin(state: State<'_, AppState>, account_id: Option<String>, model_id: Option<String>) -> CmdResult<()> {
+    Ok(state.router.set_pin(pin_from(account_id, model_id)?)?)
+}
+
+/// The model Auto uses when every free/auto option has failed (for example a cheap paid one). Nothing = no fallback.
+#[tauri::command]
+pub fn router_set_fallback_model(state: State<'_, AppState>, account_id: Option<String>, model_id: Option<String>) -> CmdResult<()> {
+    Ok(state.router.set_fallback_model(pin_from(account_id, model_id)?)?)
+}
+
+#[tauri::command]
+pub fn router_set_pin_fallback(state: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    Ok(state.router.set_pin_fallback(on)?)
+}
+
+#[tauri::command]
+pub fn router_set_pin_pipeline(state: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    Ok(state.router.set_pin_pipeline(on)?)
 }
 
 #[tauri::command]
@@ -146,6 +219,8 @@ pub fn provider_set_key(state: State<'_, AppState>, account_id: String, api_key:
     let key = a.keyring_key.ok_or("this provider does not use an API key")?;
     state.vault.set(&key, &secret)?;
     state.router.emit_pill();
+    // A new key usually means a new model list (a different plan, or the first fetch).
+    spawn_refresh(&state, account_id);
     Ok(())
 }
 

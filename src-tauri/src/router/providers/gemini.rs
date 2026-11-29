@@ -2,7 +2,7 @@
 //! The key goes in the `x-goog-api-key` header, never the URL, so it cannot leak into logs.
 
 use super::http::{client, error_from_response, join_url, rate_info, transport, IDLE_TIMEOUT};
-use super::{Provider, ProviderError, TestReport};
+use super::{listing, DiscoveredModel, Provider, ProviderError, TestReport};
 use crate::router::sse::SseDecoder;
 use crate::router::types::*;
 use async_trait::async_trait;
@@ -166,6 +166,29 @@ impl Provider for GeminiClient {
         let v: Value = resp.json().await.map_err(transport)?;
         let models: Vec<String> = v["models"].as_array().map(|a| a.iter().filter_map(|m| m["name"].as_str().map(|n| n.trim_start_matches("models/").to_string())).collect()).unwrap_or_default();
         Ok(TestReport { ok: true, message: format!("Connected ({} models listed)", models.len()), models })
+    }
+
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..8 {
+            let mut rb = self.http.get(join_url(&self.base_url, "models")).query(&[("pageSize", "1000")]).header("x-goog-api-key", &self.key);
+            if let Some(t) = &token {
+                rb = rb.query(&[("pageToken", t.as_str())]);
+            }
+            let resp = rb.send().await.map_err(transport)?;
+            if !resp.status().is_success() {
+                return Err(error_from_response(resp).await);
+            }
+            let v: Value = resp.json().await.map_err(transport)?;
+            let (page, next) = listing::parse_gemini_page(&v);
+            out.extend(page);
+            match next {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 }
 

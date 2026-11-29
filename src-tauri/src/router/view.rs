@@ -43,8 +43,17 @@ pub struct ModelView {
     pub minute_requests: i64,
     pub tpm_limit: i64,
     pub minute_tokens: i64,
-    /// active | ready | cooldown | capped | nokey | disabled
+    /// active | ready | cooldown | capped | nokey | disabled | unavailable
     pub status: String,
+}
+
+/// What the live model cache holds for one account.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSummary {
+    pub count: i64,
+    pub fetched_at: i64,
+    pub error: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +61,19 @@ pub struct ModelView {
 pub struct ProviderView {
     pub account: AccountView,
     pub models: Vec<ModelView>,
+    pub catalog: CatalogSummary,
+}
+
+/// A model the person chose by hand (the pin, or the Auto fallback), resolved to something displayable.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChosenView {
+    pub account_id: String,
+    pub model_id: String,
+    pub label: String,
+    pub account_label: String,
+    /// ready | cooldown | nokey | disabled | unavailable | removed
+    pub status: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,6 +81,13 @@ pub struct ProviderView {
 pub struct RouterState {
     pub strategy: String,
     pub allow_paid: bool,
+    pub pin: Option<ChosenView>,
+    /// When the pin cannot answer, fall back to Auto instead of failing.
+    pub pin_fallback: bool,
+    /// Issue runs use the pin too.
+    pub pin_pipeline: bool,
+    /// Used when every Auto option failed or is exhausted.
+    pub fallback: Option<ChosenView>,
     pub providers: Vec<ProviderView>,
     pub pill: Option<RouterPill>,
     pub audit: Vec<AuditEntry>,
@@ -71,13 +100,15 @@ impl Router {
         let sel = Selection { mode: None, strategy: self.strategy(), allow_paid: true, needs: Needs::default() };
         let active = self.pill()?.map(|p| (p.account, p.model_id));
         let cands = self.all_candidates()?;
+        let accounts = self.db().list_accounts()?;
         let mut providers = Vec::new();
-        for a in self.db().list_accounts()? {
+        for a in accounts.iter().cloned() {
             let mut models = Vec::new();
             for c in cands.iter().filter(|c| c.account_id == a.id) {
                 let q = c.quota.rolled(now);
                 let status = match c.exclusion(&sel, now) {
                     Some(super::select::Excluded::Disabled) => "disabled",
+                    Some(super::select::Excluded::Unavailable) => "unavailable",
                     Some(super::select::Excluded::NoKey) => "nokey",
                     Some(super::select::Excluded::Cooldown) => "cooldown",
                     Some(super::select::Excluded::Capped) => "capped",
@@ -108,6 +139,8 @@ impl Router {
                     status: status.into(),
                 });
             }
+            let cs = self.db().catalog_state(&a.id)?;
+            let catalog = CatalogSummary { count: cs.model_count, fetched_at: cs.fetched_at, error: cs.error };
             let has_key = a.keyring_key.as_deref().is_some_and(|k| self.vault().exists(k));
             providers.push(ProviderView {
                 account: AccountView {
@@ -124,8 +157,25 @@ impl Router {
                     notes: a.notes,
                 },
                 models,
+                catalog,
             });
         }
-        Ok(RouterState { strategy: self.strategy().as_str().into(), allow_paid: self.allow_paid(), providers, pill: self.pill()?, audit: self.db().list_audit(8)?, now })
+        let chosen = |p: Option<super::Pin>| -> Option<ChosenView> {
+            let p = p?;
+            let Some(a) = accounts.iter().find(|a| a.id == p.account_id) else {
+                return Some(ChosenView { label: p.model_id.clone(), account_label: "removed account".into(), status: "removed".into(), account_id: p.account_id, model_id: p.model_id });
+            };
+            let c = cands.iter().find(|c| c.account_id == p.account_id && c.model_id == p.model_id);
+            let status = match c.and_then(|c| c.exclusion_explicit(&Needs::default(), now)) {
+                None => "ready",
+                Some(super::select::Excluded::Cooldown) => "cooldown",
+                Some(super::select::Excluded::NoKey) => "nokey",
+                Some(super::select::Excluded::Unavailable) => "unavailable",
+                Some(_) => "disabled",
+            };
+            Some(ChosenView { label: c.map(|c| c.display_name.clone()).unwrap_or_else(|| p.model_id.clone()), account_label: a.label.clone(), status: status.into(), account_id: p.account_id, model_id: p.model_id })
+        };
+        let (pin, fallback) = (chosen(self.pin()), chosen(self.fallback_model()));
+        Ok(RouterState { strategy: self.strategy().as_str().into(), allow_paid: self.allow_paid(), pin, pin_fallback: self.pin_fallback(), pin_pipeline: self.pin_pipeline(), fallback, providers, pill: self.pill()?, audit: self.db().list_audit(8)?, now })
     }
 }

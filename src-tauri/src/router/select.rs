@@ -120,6 +120,8 @@ pub struct Candidate {
     pub model_id: String,
     pub display_name: String,
     pub model_enabled: bool,
+    /// False once a live fetch stopped listing this model.
+    pub available: bool,
     pub tools: bool,
     pub vision: bool,
     pub context: i64,
@@ -133,6 +135,7 @@ pub struct Candidate {
 #[serde(rename_all = "snake_case")]
 pub enum Excluded {
     Disabled,
+    Unavailable,
     NoKey,
     PaidNotAllowed,
     MissingCapability,
@@ -154,6 +157,9 @@ impl Candidate {
     pub fn exclusion(&self, sel: &Selection, now: i64) -> Option<Excluded> {
         if !self.account_enabled || !self.model_enabled {
             return Some(Excluded::Disabled);
+        }
+        if !self.available {
+            return Some(Excluded::Unavailable);
         }
         if self.keyring_key.is_some() && !self.has_secret {
             return Some(Excluded::NoKey);
@@ -177,6 +183,28 @@ impl Candidate {
         }
         if self.quota.is_capped(now) {
             return Some(Excluded::Capped);
+        }
+        None
+    }
+
+    /// Eligibility of a model the person chose by hand (pinned, or the configured fallback). Role, the Auto on/off
+    /// switch, the 90% safety cap and the paid gate are for Auto only: naming a model is the permission. It still has
+    /// to be reachable (account on, key stored, still listed, supports what the request needs, not cooling down).
+    pub fn exclusion_explicit(&self, needs: &Needs, now: i64) -> Option<Excluded> {
+        if !self.account_enabled {
+            return Some(Excluded::Disabled);
+        }
+        if !self.available {
+            return Some(Excluded::Unavailable);
+        }
+        if self.keyring_key.is_some() && !self.has_secret {
+            return Some(Excluded::NoKey);
+        }
+        if (needs.tools && !self.tools) || (needs.vision && !self.vision) || (needs.min_context > 0 && self.context < needs.min_context) {
+            return Some(Excluded::MissingCapability);
+        }
+        if self.quota.in_cooldown(now) {
+            return Some(Excluded::Cooldown);
         }
         None
     }
@@ -228,6 +256,7 @@ pub mod tests {
             model_id: format!("model-{id}"),
             display_name: id.to_string(),
             model_enabled: true,
+            available: true,
             tools: true,
             vision: false,
             context: 128_000,
@@ -302,6 +331,26 @@ pub mod tests {
         let s = Selection { needs, ..sel(AutoMode::Coding, Strategy::FreeFirst) };
         assert_eq!(ids(&rank(vec![no_tools, small, ok.clone(), fast_only], &s, NOW)), ["ok"]);
         assert_eq!(ok.exclusion(&sel(AutoMode::Fast, Strategy::FreeFirst), NOW), Some(Excluded::WrongRole));
+    }
+
+    #[test]
+    fn explicit_choice_ignores_role_enabled_cap_and_paid_gate_but_not_reachability() {
+        let needs = Needs { tools: true, ..Default::default() };
+        let mut c = cand("c", Tier::Paid, 1, 50, &["fast"]);
+        c.model_enabled = false;
+        c.quota.used = 99;
+        assert_eq!(c.exclusion_explicit(&needs, NOW), None, "paid, disabled for Auto, over the cap: still usable when chosen");
+        c.tools = false;
+        assert_eq!(c.exclusion_explicit(&needs, NOW), Some(Excluded::MissingCapability));
+        c.tools = true;
+        c.quota.cooldown_until = Some(NOW + 5);
+        assert_eq!(c.exclusion_explicit(&needs, NOW), Some(Excluded::Cooldown));
+        c.quota.cooldown_until = None;
+        c.available = false;
+        assert_eq!(c.exclusion_explicit(&needs, NOW), Some(Excluded::Unavailable));
+        c.available = true;
+        c.account_enabled = false;
+        assert_eq!(c.exclusion_explicit(&needs, NOW), Some(Excluded::Disabled));
     }
 
     #[test]

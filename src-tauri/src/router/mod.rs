@@ -1,7 +1,11 @@
 //! Quota-aware multi-provider router: picks the best usable model for an Auto mode, streams through it,
 //! and on 429 (or another failover-worthy error) cools it down and hot-swaps to the next candidate.
 
+pub mod catalog;
 pub mod headers;
+pub mod pin;
+pub mod presets;
+pub mod profile;
 pub mod providers;
 pub mod quota;
 pub mod seed;
@@ -14,7 +18,8 @@ pub mod view;
 pub mod testserver;
 
 use crate::agent::{AgentError, BackendReply, LlmBackend};
-use crate::db::{now_secs, Database, DbError, RouterPill};
+use crate::db::{now_secs, AccountRow, Database, DbError, ModelRow, RouterPill};
+pub use pin::Pin;
 use crate::events::EventSink;
 use crate::vault::{Vault, VaultError};
 use async_trait::async_trait;
@@ -97,37 +102,58 @@ impl Router {
     }
 
     // ------------------------------------------------------------ candidates
+    fn candidate_of(a: &AccountRow, m: ModelRow, has_secret: bool) -> Candidate {
+        Candidate {
+            account_id: a.id.clone(),
+            account_label: a.label.clone(),
+            kind: a.kind.clone(),
+            tier: Tier::parse(&a.tier).unwrap_or(Tier::Paid),
+            base_url: a.base_url.clone(),
+            keyring_key: a.keyring_key.clone(),
+            has_secret,
+            account_enabled: a.enabled,
+            model_row_id: m.id,
+            model_id: m.model_id,
+            display_name: m.display_name,
+            model_enabled: m.enabled,
+            available: m.available,
+            tools: m.tools,
+            vision: m.vision,
+            context: m.context,
+            roles: m.roles,
+            priority: m.priority,
+            quality: m.quality,
+            quota: m.quota,
+        }
+    }
+
+    fn has_secret(&self, a: &AccountRow) -> bool {
+        a.keyring_key.as_deref().is_some_and(|k| self.vault.exists(k))
+    }
+
     /// Every model joined with its account and key state (not yet filtered).
     pub fn all_candidates(&self) -> Result<Vec<Candidate>, DbError> {
         let accounts: HashMap<String, _> = self.db.list_accounts()?.into_iter().map(|a| (a.id.clone(), a)).collect();
         // Keyring lookups happen outside the DB lock, once per account.
-        let has_secret: HashMap<&str, bool> = accounts.iter().map(|(id, a)| (id.as_str(), a.keyring_key.as_deref().is_some_and(|k| self.vault.exists(k)))).collect();
+        let has_secret: HashMap<&str, bool> = accounts.iter().map(|(id, a)| (id.as_str(), self.has_secret(a))).collect();
         let mut out = Vec::new();
         for m in self.db.list_models()? {
             let Some(a) = accounts.get(&m.account_id) else { continue };
-            out.push(Candidate {
-                account_id: a.id.clone(),
-                account_label: a.label.clone(),
-                kind: a.kind.clone(),
-                tier: Tier::parse(&a.tier).unwrap_or(Tier::Paid),
-                base_url: a.base_url.clone(),
-                keyring_key: a.keyring_key.clone(),
-                has_secret: has_secret[a.id.as_str()],
-                account_enabled: a.enabled,
-                model_row_id: m.id,
-                model_id: m.model_id,
-                display_name: m.display_name,
-                model_enabled: m.enabled,
-                tools: m.tools,
-                vision: m.vision,
-                context: m.context,
-                roles: m.roles,
-                priority: m.priority,
-                quality: m.quality,
-                quota: m.quota,
-            });
+            let hs = has_secret[a.id.as_str()];
+            out.push(Self::candidate_of(a, m, hs));
         }
         Ok(out)
+    }
+
+    /// The candidate for a model the person named (pin or fallback), or why it cannot be used right now.
+    fn explicit_candidate(&self, p: &Pin, needs: Needs) -> Result<Result<Candidate, String>, DbError> {
+        let Ok(a) = self.db.get_account(&p.account_id) else { return Ok(Err("its provider account was removed".into())) };
+        let m = self.ensure_row(&a.id, &p.model_id, false)?;
+        let c = Self::candidate_of(&a, m, self.has_secret(&a));
+        Ok(match c.exclusion_explicit(&needs, self.now()) {
+            None => Ok(c),
+            Some(e) => Err(format!("{} / {} is {}", c.account_label, c.display_name, excluded_reason(e))),
+        })
     }
 
     pub fn ranked(&self, mode: Option<AutoMode>, needs: Needs) -> Result<Vec<Candidate>, DbError> {
@@ -139,10 +165,16 @@ impl Router {
         let now = self.now();
         let all = self.all_candidates()?;
         let sel = self.selection(None, Needs::default());
-        let cooling = all.iter().filter(|c| c.account_enabled && c.model_enabled && c.quota.in_cooldown(now)).count() as i64;
+        let cooling = all.iter().filter(|c| c.account_enabled && c.model_enabled && c.available && c.quota.in_cooldown(now)).count() as i64;
         let active_id = self.active.lock().unwrap().clone();
-        let active = active_id.and_then(|id| all.iter().find(|c| c.model_row_id == id && c.exclusion(&sel, now).is_none()).cloned());
-        let Some(c) = active.or_else(|| rank(all, &sel, now).into_iter().next()) else { return Ok(None) };
+        // A model the person chose by hand (pin or fallback) stays shown while it is reachable, even though Auto
+        // rules (role, Auto switch, safety cap) would not pick it.
+        let chosen: Vec<Pin> = [self.pin(), self.fallback_model()].into_iter().flatten().collect();
+        let is_chosen = |c: &Candidate| chosen.iter().any(|p| p.account_id == c.account_id && p.model_id == c.model_id);
+        let needs = Needs::default();
+        let active = active_id.and_then(|id| all.iter().find(|c| c.model_row_id == id && (c.exclusion(&sel, now).is_none() || (is_chosen(c) && c.exclusion_explicit(&needs, now).is_none()))).cloned());
+        let pinned = self.pin().and_then(|p| all.iter().find(|c| c.account_id == p.account_id && c.model_id == p.model_id && c.exclusion_explicit(&needs, now).is_none()).cloned());
+        let Some(c) = active.or(pinned).or_else(|| rank(all, &sel, now).into_iter().next()) else { return Ok(None) };
         let q = c.quota.rolled(now);
         Ok(Some(RouterPill {
             label: c.display_name,
@@ -168,6 +200,20 @@ impl Router {
     pub async fn chat(
         &self,
         mode: AutoMode,
+        req: ChatRequest,
+        needs: Needs,
+        on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
+    ) -> Result<RoutedCompletion, RouterError> {
+        self.chat_with(mode, None, req, needs, on_delta).await
+    }
+
+    /// Chat with failover. `pin` = a model the person chose: it is tried first and alone, then (if "fall back to Auto"
+    /// is on) Auto takes over. Whenever Auto itself runs out of usable models, the configured fallback model (usually a
+    /// cheap paid one) is tried last. The next request starts from the top again, so free tiers resume by themselves.
+    pub async fn chat_with(
+        &self,
+        mode: AutoMode,
+        pin: Option<&Pin>,
         mut req: ChatRequest,
         needs: Needs,
         on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
@@ -175,16 +221,47 @@ impl Router {
         let mut tried: HashSet<String> = HashSet::new();
         let mut failovers = 0u32;
         let mut last_err: Option<ProviderError> = None;
+        let back_to_auto = self.pin_fallback();
+        let mut pin_pending = pin;
+        let mut fallback_pending = pin.is_none() || back_to_auto;
 
         loop {
-            let next = self.ranked(Some(mode), needs)?.into_iter().find(|c| !tried.contains(&c.model_row_id));
-            let Some(cand) = next else {
+            // (candidate, was it named by hand, is it the configured fallback)
+            let mut next: Option<(Candidate, bool, bool)> = None;
+            if let Some(p) = pin_pending.take() {
+                match self.explicit_candidate(p, needs)? {
+                    Ok(c) => next = Some((c, true, false)),
+                    Err(why) if !back_to_auto => return Err(RouterError::NoCandidates { mode: "your chosen model".into(), why }),
+                    Err(why) => self.db.audit(None, "router", &format!("chosen model unusable ({why}); using {}", mode.label()), "FAILOVER")?,
+                }
+            }
+            if next.is_none() {
+                next = self.ranked(Some(mode), needs)?.into_iter().find(|c| !tried.contains(&c.model_row_id)).map(|c| (c, false, false));
+            }
+            if next.is_none() && fallback_pending {
+                fallback_pending = false;
+                if let Some(f) = self.fallback_model() {
+                    match self.explicit_candidate(&f, needs)? {
+                        Ok(c) if !tried.contains(&c.model_row_id) => {
+                            let msg = format!("every Auto option failed or is exhausted; using fallback {} / {}", c.account_label, c.display_name);
+                            self.db.audit(None, "router", &msg, "FAILOVER")?;
+                            self.events.emit("router:fallback", json!({"account": c.account_label, "model": c.display_name, "modelRowId": c.model_row_id}));
+                            next = Some((c, false, true));
+                        }
+                        Ok(_) => {}
+                        Err(why) => self.db.audit(None, "router", &format!("fallback model unusable ({why})"), "FAILOVER")?,
+                    }
+                }
+            }
+            let Some((cand, by_hand, is_fallback)) = next else {
                 return Err(match last_err {
                     Some(e) => RouterError::Provider(e),
                     None => RouterError::NoCandidates { mode: mode.label().into(), why: self.explain_empty(mode, needs)? },
                 });
             };
             tried.insert(cand.model_row_id.clone());
+            // A hand-picked model with fallback off is the only one allowed to answer.
+            let sole = by_hand && !back_to_auto;
 
             let secret = match cand.keyring_key.as_deref() {
                 Some(k) => self.vault.get(k)?,
@@ -194,6 +271,9 @@ impl Router {
                 Ok(p) => p,
                 Err(e) => {
                     self.penalize_and_announce(&cand, &e, mode, &tried, false)?;
+                    if sole {
+                        return Err(e.into());
+                    }
                     failovers += 1;
                     last_err = Some(e);
                     continue;
@@ -230,18 +310,19 @@ impl Router {
                         completion,
                         account_label: cand.account_label,
                         model_id: cand.model_id,
-                        display_name: cand.display_name,
+                        display_name: if is_fallback { format!("{} (fallback)", cand.display_name) } else { cand.display_name },
                         tier: cand.tier,
                         failovers,
                     });
                 }
-                Err(e) if e.is_failover() && !emitted => {
+                Err(e) if e.is_failover() && !emitted && !sole => {
                     self.penalize_and_announce(&cand, &e, mode, &tried, false)?;
                     failovers += 1;
                     last_err = Some(e);
                 }
                 Err(e) => {
-                    // Text already reached the UI (or the error is a config problem): swapping silently would duplicate output.
+                    // Text already reached the UI (or the error is a config problem, or the person wants only this
+                    // model): swapping silently would duplicate output or override their choice.
                     if e.is_failover() {
                         self.penalize(&cand, &e)?;
                         self.emit_pill();
@@ -260,6 +341,7 @@ impl Router {
             let k = match c.exclusion(&sel, now) {
                 None => "usable",
                 Some(select::Excluded::Disabled) => "disabled",
+                Some(select::Excluded::Unavailable) => "no longer listed by the provider",
                 Some(select::Excluded::NoKey) => "no API key",
                 Some(select::Excluded::PaidNotAllowed) => "paid (not allowed)",
                 Some(select::Excluded::MissingCapability) => "missing capability",
@@ -370,29 +452,13 @@ impl Router {
         let started = std::time::Instant::now();
         let mut report = provider.test().await?;
         report.message = format!("{} in {} ms", report.message, started.elapsed().as_millis());
-        // Ollama: whatever is installed becomes a selectable (unlimited) model.
-        if a.kind == "ollama" {
-            for name in &report.models {
-                if self.db.find_model(&a.id, name)?.is_none() {
-                    self.db.insert_model(&crate::db::NewModel {
-                        account_id: &a.id,
-                        model_id: name,
-                        display_name: name,
-                        window_type: quota::WindowType::Unlimited,
-                        limit: 0,
-                        rpm_limit: 0,
-                        tpm_limit: 0,
-                        tools: true,
-                        vision: false,
-                        context: 32_768,
-                        roles: &["fast", "coding"],
-                        priority: 50,
-                        quality: 45,
-                        verified: true,
-                        source_note: "Discovered from the local Ollama install.",
-                    })?;
-                }
-            }
+        // A working key also refreshes the live model list (what is installed for Ollama, what is offered elsewhere).
+        let refreshed = self.refresh_catalog(account_id, true).await?;
+        if refreshed.ok {
+            report.models = self.db.list_catalog(account_id)?.into_iter().map(|c| c.model_id).collect();
+            report.message = format!("{} · {} models cached", report.message, refreshed.count);
+        } else if let Some(e) = refreshed.error {
+            report.message = format!("{} · model list failed: {e}", report.message);
         }
         self.events.emit("router:quota", json!({}));
         Ok(report)
@@ -410,6 +476,32 @@ impl LlmBackend for Router {
     ) -> Result<BackendReply, AgentError> {
         let r = self.chat(mode, req, needs, &mut *on_delta).await.map_err(|e| AgentError::Llm(e.to_string()))?;
         Ok(BackendReply { completion: r.completion, model: format!("{} / {}", r.account_label, r.display_name), failovers: r.failovers })
+    }
+
+    async fn complete_pinned(
+        &self,
+        pin: Option<&Pin>,
+        mode: AutoMode,
+        req: ChatRequest,
+        needs: Needs,
+        on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
+    ) -> Result<BackendReply, AgentError> {
+        let r = self.chat_with(mode, pin, req, needs, &mut *on_delta).await.map_err(|e| AgentError::Llm(e.to_string()))?;
+        Ok(BackendReply { completion: r.completion, model: format!("{} / {}", r.account_label, r.display_name), failovers: r.failovers })
+    }
+}
+
+fn excluded_reason(e: select::Excluded) -> &'static str {
+    use select::Excluded::*;
+    match e {
+        Disabled => "switched off",
+        Unavailable => "no longer listed by its provider",
+        NoKey => "missing its API key",
+        PaidNotAllowed => "paid and not allowed",
+        MissingCapability => "missing a capability this request needs (tool calls?)",
+        WrongRole => "not suited to this mode",
+        Cooldown => "cooling down after an error",
+        Capped => "at its safety cap",
     }
 }
 
@@ -673,21 +765,18 @@ mod tests {
     }
 
     #[test]
-    fn seeding_is_idempotent_preserves_edits_and_respects_deletions() {
+    fn seeding_is_idempotent_ships_no_model_ids_and_respects_deletions() {
         let db = Database::open_in_memory().unwrap();
         seed::seed_defaults(&db).unwrap();
         let n_accounts = db.list_accounts().unwrap().len();
-        let n_models = db.list_models().unwrap().len();
-        assert!(n_accounts >= 6 && n_models >= 10);
-        // Every seeded limit is flagged unverified until the user edits it (unlimited rows have nothing to verify).
-        assert!(db.list_models().unwrap().iter().all(|m| m.verified == (m.quota.window_type == WindowType::Unlimited)));
-        let m = db.list_models().unwrap().into_iter().find(|m| m.model_id == "gemini-3.6-flash").unwrap();
-        db.set_model_limits(&m.id, WindowType::Rpd, 500, 20, 0).unwrap();
+        assert!(n_accounts >= 6);
+        // Only the offline mock ships a model; everything else is discovered live.
+        let models = db.list_models().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "mock-1");
         seed::seed_defaults(&db).unwrap();
-        assert_eq!((db.list_accounts().unwrap().len(), db.list_models().unwrap().len()), (n_accounts, n_models));
-        let m = db.get_model(&m.id).unwrap();
-        assert_eq!((m.quota.limit, m.quota.rpm_limit, m.verified), (500, 20, true));
-        // Cerebras is seeded disabled (no renewing free tier), the mock too; nothing needing a key is usable yet.
+        assert_eq!((db.list_accounts().unwrap().len(), db.list_models().unwrap().len()), (n_accounts, 1));
+        // Cerebras is seeded disabled (no renewing free tier), the mock too.
         let accts = db.list_accounts().unwrap();
         assert!(!accts.iter().find(|a| a.seed_id.as_deref() == Some("cerebras-trial")).unwrap().enabled);
         // A deleted seed account stays deleted.
@@ -695,6 +784,8 @@ mod tests {
         db.delete_account(&g.id).unwrap();
         seed::seed_defaults(&db).unwrap();
         assert!(db.account_by_seed("groq-free").unwrap().is_none());
+        // Free-tier limits for new models come from the seed, flagged unverified.
+        assert!(seed::seed_limits("gemini-free").is_some() && seed::seed_priority("gemini-free").is_some());
     }
 
     #[test]
@@ -703,7 +794,11 @@ mod tests {
         seed::seed_defaults(&db).unwrap();
         let vault = Arc::new(MemoryVault::default());
         vault.set("provider:groq-free", "gsk_SUPERSECRET").unwrap();
-        let router = Router::new(db, vault, Arc::new(MapFactory(HashMap::new())), Arc::new(CollectSink::default()));
+        let router = Router::new(db.clone(), vault, Arc::new(MapFactory(HashMap::new())), Arc::new(CollectSink::default()));
+        for label in ["Groq Free", "Gemini Free"] {
+            let a = db.list_accounts().unwrap().into_iter().find(|a| a.label == label).unwrap();
+            router.ensure_row(&a.id, "some-model", true).unwrap();
+        }
         let state = router.state().unwrap();
         let json = serde_json::to_string(&state).unwrap();
         assert!(!json.contains("SUPERSECRET") && !json.contains("provider:groq-free"));
@@ -711,6 +806,196 @@ mod tests {
         assert!(groq.account.has_key && groq.models.iter().all(|m| m.status == "ready" || m.status == "active"));
         let gem = state.providers.iter().find(|p| p.account.label == "Gemini Free").unwrap();
         assert!(!gem.account.has_key && gem.models.iter().all(|m| m.status == "nokey"));
+    }
+
+    // ---------------------------------------------------------------- live catalog, pin, fallback model
+
+    /// A provider whose model list and chat behaviour are scripted; the answer text names the model that served it.
+    struct Live {
+        list: Mutex<Result<Vec<providers::DiscoveredModel>, ProviderError>>,
+        fail_chat: bool,
+        lists: Mutex<u32>,
+    }
+    impl Live {
+        fn ok(ids: &[&str]) -> Arc<Live> {
+            Arc::new(Live { list: Mutex::new(Ok(ids.iter().map(|i| providers::DiscoveredModel::bare(*i)).collect())), fail_chat: false, lists: Mutex::new(0) })
+        }
+    }
+    #[async_trait]
+    impl Provider for Live {
+        async fn stream_chat(&self, r: &ChatRequest, on: &mut (dyn for<'s> FnMut(&'s str) + Send)) -> Result<Completion, ProviderError> {
+            if self.fail_chat {
+                return Err(ProviderError::RateLimited { retry_after_secs: Some(60.0), rate: Default::default(), message: "429".into() });
+            }
+            let t = format!("served by {}", r.model);
+            on(&t);
+            Ok(Completion { text: t, ..Default::default() })
+        }
+        async fn test(&self) -> Result<TestReport, ProviderError> { Ok(TestReport { ok: true, message: "ok".into(), models: vec![] }) }
+        async fn list_models(&self) -> Result<Vec<providers::DiscoveredModel>, ProviderError> {
+            *self.lists.lock().unwrap() += 1;
+            self.list.lock().unwrap().clone()
+        }
+    }
+    /// One `Live` per base_url.
+    struct LiveFactory(HashMap<String, Arc<Live>>);
+    impl ProviderFactory for LiveFactory {
+        fn build(&self, s: ProviderSpec) -> Result<Arc<dyn Provider>, ProviderError> {
+            Ok(self.0.get(s.base_url.as_deref().unwrap_or("")).cloned().ok_or_else(|| ProviderError::Config("no provider".into()))? as Arc<dyn Provider>)
+        }
+    }
+    fn live_rig(accounts: Vec<(&str, &str, Arc<Live>)>) -> (Router, Arc<Database>, Arc<AtomicI64>, HashMap<String, String>) {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut map = HashMap::new();
+        let mut ids = HashMap::new();
+        for (name, tier, live) in accounts {
+            let a = db.insert_account(&NewAccount { kind: "openai_compat", label: name, tier, keyring_key: None, base_url: Some(name), is_custom: true, enabled: true, seed_id: None, notes: "" }).unwrap();
+            ids.insert(name.to_string(), a.id);
+            map.insert(name.to_string(), live);
+        }
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let c2 = clock.clone();
+        let router = Router::new(db.clone(), Arc::new(MemoryVault::default()), Arc::new(LiveFactory(map)), Arc::new(CollectSink::default())).with_clock(Arc::new(move || c2.load(Ordering::SeqCst)));
+        (router, db, clock, ids)
+    }
+    async fn ask(r: &Router, mode: AutoMode, pin: Option<&Pin>) -> Result<RoutedCompletion, RouterError> {
+        r.chat_with(mode, pin, req(), Needs::default(), &mut |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn first_refresh_caches_the_live_list_and_adopts_a_few_models_into_auto() {
+        let live = Live::ok(&["acme-pro-reasoner-405b", "acme-coder-32b", "acme-flash", "acme-nano", "acme-embed-v2", "acme-extra-9b"]);
+        let (r, db, clock, ids) = live_rig(vec![("acme", "paid", live.clone())]);
+        let id = &ids["acme"];
+        let rep = r.refresh_catalog(id, false).await.unwrap();
+        assert!(rep.ok && !rep.cached && rep.count == 6 && rep.adopted == 4, "{rep:?}");
+        // Everything listed is cached (including the embedding model, flagged non-chat) but only a few joined Auto.
+        let view = r.catalog_view(id).unwrap();
+        assert_eq!(view.total, 6);
+        assert!(!view.models.iter().find(|m| m.model_id == "acme-embed-v2").unwrap().chat);
+        assert_eq!(view.models.iter().filter(|m| m.in_auto).count(), 4);
+        assert!(!view.models.iter().find(|m| m.model_id == "acme-embed-v2").unwrap().in_auto);
+        // A second call inside the TTL is served from cache without hitting the provider.
+        let again = r.refresh_catalog(id, false).await.unwrap();
+        assert!(again.cached);
+        assert_eq!(*live.lists.lock().unwrap(), 1);
+        // Past the TTL it is stale again; a forced refresh always fetches.
+        clock.store(1_000_000 + catalog::CATALOG_TTL_SECS + 1, Ordering::SeqCst);
+        assert!(r.catalog_is_stale(id));
+        r.refresh_catalog(id, true).await.unwrap();
+        assert_eq!(*live.lists.lock().unwrap(), 2);
+        assert_eq!(db.list_models().unwrap().len(), 4, "a re-fetch never duplicates rows");
+    }
+
+    #[tokio::test]
+    async fn retired_models_leave_auto_returned_ones_come_back_and_typed_ids_are_never_retired() {
+        let live = Live::ok(&["m-a-70b", "m-b-70b", "m-c-70b"]);
+        let (r, db, _c, ids) = live_rig(vec![("p", "paid", live.clone())]);
+        let id = &ids["p"];
+        r.refresh_catalog(id, true).await.unwrap();
+        r.ensure_row(id, "typed-by-hand", true).unwrap();
+        *live.list.lock().unwrap() = Ok(vec![providers::DiscoveredModel::bare("m-a-70b")]);
+        let rep = r.refresh_catalog(id, true).await.unwrap();
+        assert_eq!(rep.retired, 2);
+        let rows = db.list_models().unwrap();
+        let avail = |n: &str| rows.iter().find(|m| m.model_id == n).unwrap().available;
+        assert_eq!((avail("m-a-70b"), avail("m-b-70b"), avail("typed-by-hand")), (true, false, true));
+        // Auto no longer routes to the retired one.
+        assert!(r.ranked(Some(AutoMode::Fast), Needs::default()).unwrap().iter().all(|c| c.model_id != "m-b-70b"));
+        // An empty answer is treated as a flaky endpoint, not as "everything was retired".
+        *live.list.lock().unwrap() = Ok(vec![]);
+        assert_eq!(r.refresh_catalog(id, true).await.unwrap().retired, 0);
+        // The model returns: it is available again.
+        *live.list.lock().unwrap() = Ok(vec![providers::DiscoveredModel::bare("m-b-70b")]);
+        r.refresh_catalog(id, true).await.unwrap();
+        assert!(db.list_models().unwrap().iter().find(|m| m.model_id == "m-b-70b").unwrap().available);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_recorded_and_keeps_the_old_cache() {
+        let live = Live::ok(&["only-model-70b"]);
+        let (r, db, _c, ids) = live_rig(vec![("p", "paid", live.clone())]);
+        let id = &ids["p"];
+        r.refresh_catalog(id, true).await.unwrap();
+        *live.list.lock().unwrap() = Err(ProviderError::Auth("401: bad key".into()));
+        let rep = r.refresh_catalog(id, true).await.unwrap();
+        assert!(!rep.ok && rep.error.as_deref().unwrap().contains("401"));
+        let v = r.catalog_view(id).unwrap();
+        assert_eq!(v.total, 1, "stale cache beats an empty picker");
+        assert!(v.error.contains("401"));
+        assert_eq!(db.list_models().unwrap().len(), 1, "rows are not retired by a failed fetch");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_model_is_used_even_if_not_in_auto_and_fails_over_to_auto_or_not_by_setting() {
+        let good = Live::ok(&["auto-model-70b"]);
+        let picky = Live::ok(&["chosen-model-8b"]);
+        let (r, _db, _c, ids) = live_rig(vec![("good", "free", good), ("picky", "paid", picky)]);
+        r.refresh_catalog(&ids["good"], true).await.unwrap();
+        r.refresh_catalog(&ids["picky"], true).await.unwrap();
+        // Auto uses the free account; the paid one is not allowed.
+        assert_eq!(ask(&r, AutoMode::Fast, None).await.unwrap().completion.text, "served by auto-model-70b");
+        // Pinning a paid model that Auto would never touch works: naming it is the permission.
+        let pin = Pin { account_id: ids["picky"].clone(), model_id: "chosen-model-8b".into() };
+        r.set_pin(Some(pin.clone())).unwrap();
+        let out = ask(&r, AutoMode::Fast, Some(&pin)).await.unwrap();
+        assert_eq!((out.completion.text.as_str(), out.failovers), ("served by chosen-model-8b", 0));
+        assert_eq!(r.pill().unwrap().unwrap().model_id, "chosen-model-8b");
+        assert_eq!(r.state().unwrap().pin.unwrap().status, "ready");
+        // The pinned model is cooling down: with fall-back on, Auto answers; with it off, the person gets the error.
+        let row = r.ensure_row(&ids["picky"], "chosen-model-8b", false).unwrap();
+        r.db.update_quota(&row.id, |q| q.start_cooldown(1_000_000, 300)).unwrap();
+        assert_eq!(ask(&r, AutoMode::Fast, Some(&pin)).await.unwrap().completion.text, "served by auto-model-70b");
+        r.set_pin_fallback(false).unwrap();
+        let err = ask(&r, AutoMode::Fast, Some(&pin)).await.err().unwrap();
+        assert!(matches!(err, RouterError::NoCandidates { .. }) && err.to_string().contains("cooling"), "{err}");
+        // Clearing the pin returns to Auto.
+        r.set_pin(None).unwrap();
+        assert!(r.pin().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_chosen_model_that_429s_is_not_silently_replaced_when_fallback_is_off() {
+        let limited = Arc::new(Live { list: Mutex::new(Ok(vec![providers::DiscoveredModel::bare("lim-70b")])), fail_chat: true, lists: Mutex::new(0) });
+        let good = Live::ok(&["auto-70b"]);
+        let (r, _db, _c, ids) = live_rig(vec![("lim", "free", limited), ("good", "free", good)]);
+        r.refresh_catalog(&ids["lim"], true).await.unwrap();
+        r.refresh_catalog(&ids["good"], true).await.unwrap();
+        let pin = Pin { account_id: ids["lim"].clone(), model_id: "lim-70b".into() };
+        r.set_pin_fallback(false).unwrap();
+        let err = ask(&r, AutoMode::Fast, Some(&pin)).await.err().unwrap();
+        assert!(matches!(err, RouterError::Provider(ProviderError::RateLimited { .. })), "{err}");
+        // It still went into cooldown so the next Auto request skips it.
+        let row = r.ensure_row(&ids["lim"], "lim-70b", false).unwrap();
+        assert!(r.db.get_model(&row.id).unwrap().quota.cooldown_until.is_some());
+        r.set_pin_fallback(true).unwrap();
+        r.clear_cooldowns().unwrap();
+        let out = ask(&r, AutoMode::Fast, Some(&pin)).await.unwrap();
+        assert_eq!((out.completion.text.as_str(), out.failovers), ("served by auto-70b", 1));
+    }
+
+    #[tokio::test]
+    async fn the_fallback_model_answers_only_when_every_auto_option_is_gone_and_free_resumes_afterwards() {
+        let free = Arc::new(Live { list: Mutex::new(Ok(vec![providers::DiscoveredModel::bare("free-70b")])), fail_chat: true, lists: Mutex::new(0) });
+        let cheap = Live::ok(&["cheap-paid-8b"]);
+        let (r, db, _c, ids) = live_rig(vec![("free", "free", free), ("cheap", "paid", cheap)]);
+        r.refresh_catalog(&ids["free"], true).await.unwrap();
+        r.refresh_catalog(&ids["cheap"], true).await.unwrap();
+        let fb = Pin { account_id: ids["cheap"].clone(), model_id: "cheap-paid-8b".into() };
+        // Without a fallback the free failure surfaces.
+        assert!(ask(&r, AutoMode::Fast, None).await.is_err());
+        r.clear_cooldowns().unwrap();
+        r.set_fallback_model(Some(fb)).unwrap();
+        let out = ask(&r, AutoMode::Fast, None).await.unwrap();
+        assert_eq!(out.completion.text, "served by cheap-paid-8b");
+        assert!(out.display_name.ends_with("(fallback)"), "{}", out.display_name);
+        assert!(db.list_audit(10).unwrap().iter().any(|a| a.action.contains("using fallback")));
+        // The paid model is still not part of Auto itself (allow_paid stays off).
+        assert!(r.ranked(Some(AutoMode::Fast), Needs::default()).unwrap().iter().all(|c| c.account_label != "cheap"));
+        // Once free recovers (cooldown cleared) the very next request goes back to it: no sticky fallback.
+        r.clear_cooldowns().unwrap();
+        let ranked: Vec<String> = r.ranked(Some(AutoMode::Fast), Needs::default()).unwrap().into_iter().map(|c| c.account_label).collect();
+        assert_eq!(ranked, ["free"]);
     }
 
     /// End to end over real HTTP: server A answers 429 with headers, server B streams SSE.

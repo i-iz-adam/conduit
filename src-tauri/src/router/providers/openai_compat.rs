@@ -2,7 +2,8 @@
 //! Mistral, vLLM, LM Studio and anything else that speaks `/chat/completions` with SSE.
 
 use super::http::{client, error_from_response, join_url, rate_info, transport, IDLE_TIMEOUT};
-use super::{Provider, ProviderError, TestReport};
+use super::listing::parse_openai_list;
+use super::{DiscoveredModel, Provider, ProviderError, TestReport};
 use crate::router::sse::SseDecoder;
 use crate::router::types::*;
 use async_trait::async_trait;
@@ -182,12 +183,47 @@ impl Provider for OpenAiCompatClient {
         let models: Vec<String> = v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
         Ok(TestReport { ok: true, message: format!("Connected ({} models listed)", models.len()), models })
     }
+
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let resp = self.authed(self.http.get(models_url(&self.base_url))).send().await.map_err(transport)?;
+        if !resp.status().is_success() {
+            return Err(error_from_response(resp).await);
+        }
+        let v: Value = resp.json().await.map_err(transport)?;
+        Ok(parse_openai_list(&v))
+    }
+}
+
+/// Where the model list lives. Almost everyone serves `<base>/models`; the GitHub Models inference endpoint does not
+/// list models at all, its catalog is a separate path on the same host.
+pub fn models_url(base_url: &str) -> String {
+    match url::Url::parse(base_url) {
+        Ok(u) if u.host_str() == Some("models.github.ai") => "https://models.github.ai/catalog/models".into(),
+        _ => join_url(base_url, "models"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::router::testserver::*;
+
+    #[test]
+    fn github_models_lists_from_its_catalog_everyone_else_from_slash_models() {
+        assert_eq!(models_url("https://models.github.ai/inference"), "https://models.github.ai/catalog/models");
+        assert_eq!(models_url("https://api.groq.com/openai/v1/"), "https://api.groq.com/openai/v1/models");
+    }
+
+    #[tokio::test]
+    async fn lists_models_over_http_with_bearer() {
+        let body = r#"{"data":[{"id":"m1","context_length":4096},{"id":"m2"}]}"#;
+        let srv = serve(vec![http_response("200 OK", &[("content-type", "application/json")], body)]).await;
+        let c = OpenAiCompatClient::new(format!("{}/v1", srv.base_url), Some("sk-list".into()));
+        let m = c.list_models().await.unwrap();
+        assert_eq!((m.len(), m[0].id.as_str(), m[0].context), (2, "m1", Some(4096)));
+        let raw = srv.requests.lock().unwrap()[0].clone();
+        assert!(raw.starts_with("GET /v1/models") && raw.to_lowercase().contains("authorization: bearer sk-list"));
+    }
 
     fn req() -> ChatRequest {
         ChatRequest { model: "m".into(), messages: vec![ChatMessage::user("hi")], ..Default::default() }

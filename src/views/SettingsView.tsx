@@ -4,6 +4,9 @@ import { useRouter } from "../stores/router";
 import { useNow } from "../lib/useNow";
 import { ProviderSection } from "../components/settings/ProviderSection";
 import { AddProviderModal } from "../components/settings/AddProviderModal";
+import { ModelBrowser, type BrowserMode } from "../components/settings/ModelBrowser";
+import { useToasts } from "../stores/toasts";
+import type { ChosenView } from "../lib/ipc";
 
 type Tab = "providers" | "security";
 
@@ -145,10 +148,92 @@ function Security() {
   );
 }
 
+
+const CHOSEN_NOTE: Record<ChosenView["status"], string> = {
+  ready: "",
+  cooldown: "cooling down after an error",
+  nokey: "its provider has no API key",
+  disabled: "its provider is switched off",
+  unavailable: "the provider no longer lists it",
+  removed: "its provider was deleted",
+};
+
+function ChosenRow({ title, hint, chosen, emptyLabel, onChoose, onClear }: { title: string; hint: string; chosen: ChosenView | null; emptyLabel: string; onChoose: () => void; onClear: () => void }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-obsidian p-3">
+      <div className="min-w-0">
+        <div className="text-xs font-semibold text-slate-100">{title}</div>
+        <div className="text-[11px] text-slate-500">{hint}</div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          {chosen ? (
+            <>
+              <span className="rounded-lg border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 font-mono text-[11px] text-indigo-200">{chosen.accountLabel} / {chosen.label}</span>
+              {chosen.status !== "ready" && <span className="font-mono text-[10px] text-amber-300">not usable right now: {CHOSEN_NOTE[chosen.status]}</span>}
+            </>
+          ) : <span className="font-mono text-[11px] text-slate-500">{emptyLabel}</span>}
+        </div>
+      </div>
+      <div className="flex gap-2 text-[11px]">
+        <button onClick={onChoose} className="rounded-lg border bg-slatecard px-3 py-1.5 font-semibold text-indigo-300 hover:bg-surface">{chosen ? "Change…" : "Choose…"}</button>
+        {chosen && <button onClick={onClear} className="rounded-lg border bg-slatecard px-3 py-1.5 font-semibold text-slate-300 hover:bg-surface">{emptyLabel.startsWith("Auto") ? "Back to Auto" : "Clear"}</button>}
+      </div>
+    </div>
+  );
+}
+
+function ModelSelection() {
+  const { state, setPin, setFallbackModel, setPinFallback, setPinPipeline } = useRouter();
+  const [picker, setPicker] = useState<BrowserMode | null>(null);
+  return (
+    <div className="rounded-2xl border bg-slatecard p-4">
+      <div className="text-xs font-semibold text-white">Model Selection</div>
+      <div className="mt-0.5 text-[11px] text-slate-400">Auto (above) keeps rotating across your free tiers. Pin a model to override it for chat, and choose a safety-net model for when every free option is down.</div>
+      <div className="mt-3 space-y-2">
+        <ChosenRow
+          title="Chat model"
+          hint="Chat uses exactly this model instead of Auto, even if it is paid or not in Auto."
+          chosen={state?.pin ?? null}
+          emptyLabel="Auto: the router picks per mode"
+          onChoose={() => setPicker("pin")}
+          onClear={() => void setPin(null, null)}
+        />
+        {state?.pin && (
+          <div className="flex flex-wrap gap-2 pl-1">
+            <Toggle on={!!state.pinFallback} onClick={() => void setPinFallback(!state.pinFallback)} label={state.pinFallback ? "If it fails: fall back to Auto" : "If it fails: show the error"} />
+            <Toggle on={!!state.pinPipeline} onClick={() => void setPinPipeline(!state.pinPipeline)} label={state.pinPipeline ? "Also used for issue runs" : "Issue runs keep using Auto"} />
+          </div>
+        )}
+        <ChosenRow
+          title="Fallback when free options fail"
+          hint="Used only after every Auto option has failed or is exhausted (429s, caps, outages). Each new message tries Auto first again, so free tiers take over as soon as they work. Not limited by “Paid fallback”: choosing it is the permission."
+          chosen={state?.fallback ?? null}
+          emptyLabel="None: a failure shows an error"
+          onChoose={() => setPicker("fallback")}
+          onClear={() => void setFallbackModel(null, null)}
+        />
+      </div>
+      {picker && <ModelBrowser mode={picker} onClose={() => setPicker(null)} />}
+    </div>
+  );
+}
+
 export function SettingsView() {
   const [tab, setTab] = useState<Tab>("providers");
   const [adding, setAdding] = useState<ProviderKind | null>(null);
   const { state, fetchedAt, refresh, setStrategy, setAllowPaid, simulate429, clearCooldowns } = useRouter();
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const refreshAll = async () => {
+    setRefreshingAll(true);
+    try {
+      const rs = await ipc.providerRefreshAll();
+      const ok = rs.filter((r) => r.ok).length;
+      useToasts.getState().push(`Model lists refreshed: ${ok} of ${rs.length} providers${rs.length - ok ? " (the rest need a key or failed; see each provider)" : ""}`, ok === rs.length ? "emerald" : "amber");
+      await refresh();
+    } catch (e) {
+      useToasts.getState().push(String(e), "rose");
+    }
+    setRefreshingAll(false);
+  };
   const now = useNow(1000);
   const elapsed = (now - fetchedAt) / 1000;
 
@@ -167,6 +252,7 @@ export function SettingsView() {
         </div>
         {tab === "providers" && (
           <div className="flex items-center gap-2">
+            <button onClick={() => void refreshAll()} disabled={refreshingAll} className="rounded-lg border bg-slatecard px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-surface disabled:opacity-60">{refreshingAll ? "Fetching…" : "Refresh all models"}</button>
             <button onClick={() => setAdding("gemini")} className="rounded-lg border bg-slatecard px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-surface">+ Add Account</button>
             <button onClick={() => setAdding("openai_compat")} className="rounded-lg border bg-slatecard px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-surface">+ Add Custom Provider</button>
           </div>
@@ -192,6 +278,8 @@ export function SettingsView() {
                 <button onClick={() => void simulate429()} className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2 text-xs font-semibold text-rose-300 transition-all hover:bg-rose-500/25">Simulate 429 Failover</button>
               </div>
             </div>
+
+            <ModelSelection />
 
             {state === null && <div className="font-mono text-xs text-slate-500">Loading providers…</div>}
             {state?.providers.map((p) => <ProviderSection key={p.account.id} p={p} elapsed={elapsed} />)}

@@ -4,6 +4,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod http;
+pub mod listing;
 pub mod mock;
 pub mod ollama;
 pub mod openai_compat;
@@ -45,6 +46,27 @@ pub struct TestReport {
     pub models: Vec<String>,
 }
 
+/// One model as a provider's own listing endpoint reported it. `None` means "the provider does not say".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub name: String,
+    pub context: Option<i64>,
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    /// Some(true) only when the provider publishes prices and both are zero.
+    pub free: Option<bool>,
+    /// Some(false) when the provider says it is not a text-chat model (embedding, speech, image).
+    pub chat: Option<bool>,
+}
+
+impl DiscoveredModel {
+    pub fn bare(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self { name: id.clone(), id, ..Default::default() }
+    }
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// Streams the reply; `on_delta` gets text as it arrives. Tool calls are returned whole in the `Completion`.
@@ -56,6 +78,11 @@ pub trait Provider: Send + Sync {
 
     /// Cheap authenticated call that does not consume generation quota.
     async fn test(&self) -> Result<TestReport, ProviderError>;
+
+    /// The provider's live model list. The default falls back to the ids `test()` reports.
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        Ok(self.test().await?.models.into_iter().map(DiscoveredModel::bare).collect())
+    }
 }
 
 /// What the factory needs to build a client. The secret is passed in memory only.

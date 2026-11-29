@@ -144,6 +144,18 @@ pub trait LlmBackend: Send + Sync {
         needs: Needs,
         on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
     ) -> Result<BackendReply, AgentError>;
+
+    /// Like `complete`, but honours a model the person chose by hand. Backends with only one model ignore the pin.
+    async fn complete_pinned(
+        &self,
+        _pin: Option<&crate::router::Pin>,
+        mode: AutoMode,
+        req: ChatRequest,
+        needs: Needs,
+        on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
+    ) -> Result<BackendReply, AgentError> {
+        self.complete(mode, req, needs, on_delta).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +181,8 @@ pub enum StopReason {
 
 pub struct AgentConfig {
     pub mode: AutoMode,
+    /// A model the person chose by hand; `None` = Auto.
+    pub pin: Option<crate::router::Pin>,
     pub max_turns: usize,
     pub max_tokens: Option<u32>,
     /// Who answers approval cards. `None` means every Write tool call is refused (safe default).
@@ -182,7 +196,7 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { mode: AutoMode::Fast, max_turns: MAX_TURNS, max_tokens: None, approver: None, policy: None, audit: None, cards: None }
+        Self { mode: AutoMode::Fast, pin: None, max_turns: MAX_TURNS, max_tokens: None, approver: None, policy: None, audit: None, cards: None }
     }
 }
 
@@ -297,7 +311,7 @@ pub async fn run_agent(
         emit(AgentEvent::TurnStart { turn, model: None });
         let req = ChatRequest { model: String::new(), messages: messages.clone(), tools: specs.clone(), max_tokens: cfg.max_tokens, temperature: None };
         let reply = backend
-            .complete(cfg.mode, req, needs, &mut |d| emit(AgentEvent::Delta { text: d.to_string() }))
+            .complete_pinned(cfg.pin.as_ref(), cfg.mode, req, needs, &mut |d| emit(AgentEvent::Delta { text: d.to_string() }))
             .await
             .map_err(|e| {
                 emit(AgentEvent::Error { message: e.to_string() });

@@ -47,7 +47,7 @@ export type ProviderKind = "gemini" | "anthropic" | "openai" | "openai_compat" |
 export type AutoMode = "fast" | "coding" | "reasoning";
 export type Strategy = "free_first" | "quality_first";
 export type WindowType = "rpm" | "rpd" | "tpm" | "5h_window" | "unlimited";
-export type ModelStatus = "active" | "ready" | "cooldown" | "capped" | "nokey" | "disabled";
+export type ModelStatus = "active" | "ready" | "cooldown" | "capped" | "nokey" | "disabled" | "unavailable";
 
 export interface AccountView {
   id: string;
@@ -90,6 +90,8 @@ export interface ModelView {
 export interface ProviderView {
   account: AccountView;
   models: ModelView[];
+  /** What the live model cache holds (fetchedAt 0 = never fetched). */
+  catalog: { count: number; fetchedAt: number; error: string };
 }
 
 export interface AuditEntry {
@@ -100,9 +102,71 @@ export interface AuditEntry {
   status: string;
 }
 
+/** A model the person chose by hand: the pin (chat uses exactly this) or the Auto fallback. */
+export interface ChosenView {
+  accountId: string;
+  modelId: string;
+  label: string;
+  accountLabel: string;
+  status: "ready" | "cooldown" | "nokey" | "disabled" | "unavailable" | "removed";
+}
+
+export interface Preset {
+  id: string;
+  label: string;
+  kind: ProviderKind;
+  baseUrl: string | null;
+  tier: Tier;
+  needsKey: boolean;
+  keyHint: string;
+  signup: string;
+  note: string;
+}
+
+export interface RefreshReport {
+  accountId: string;
+  ok: boolean;
+  cached: boolean;
+  count: number;
+  adopted: number;
+  retired: number;
+  error: string | null;
+}
+
+export interface CatalogEntry {
+  modelId: string;
+  displayName: string;
+  context: number;
+  tools: boolean | null;
+  vision: boolean | null;
+  free: boolean | null;
+  chat: boolean;
+  quality: number;
+  roles: string[];
+  inAuto: boolean;
+  rowId: string | null;
+  pinned: boolean;
+  fallback: boolean;
+}
+
+export interface CatalogView {
+  accountId: string;
+  fetchedAt: number;
+  attemptedAt: number;
+  error: string;
+  stale: boolean;
+  total: number;
+  models: CatalogEntry[];
+}
+
 export interface RouterState {
   strategy: Strategy;
   allowPaid: boolean;
+  pin: ChosenView | null;
+  pinFallback: boolean;
+  pinPipeline: boolean;
+  /** Used when every Auto option failed or is exhausted (for example a cheap paid model). */
+  fallback: ChosenView | null;
   providers: ProviderView[];
   pill: RouterPill | null;
   audit: AuditEntry[];
@@ -133,7 +197,8 @@ export interface NewProviderInput {
   tier: Tier;
   baseUrl?: string;
   apiKey?: string;
-  models: NewModelInput[];
+  /** Optional: models normally arrive from the provider's live list. */
+  models?: NewModelInput[];
 }
 
 export interface FailoverEvent {
@@ -411,6 +476,15 @@ export const ipc = {
   modelSetLimits: (modelId: string, windowType: WindowType, limit: number, rpmLimit: number, tpmLimit: number) =>
     invoke<void>("model_set_limits", { modelId, windowType, limit, rpmLimit, tpmLimit }),
   modelDelete: (modelId: string) => invoke<void>("model_delete", { modelId }),
+  providerPresets: () => invoke<Preset[]>("provider_presets"),
+  providerRefreshModels: (accountId: string, force = true) => invoke<RefreshReport>("provider_refresh_models", { accountId, force }),
+  providerRefreshAll: () => invoke<RefreshReport[]>("provider_refresh_all"),
+  routerCatalog: (accountId: string) => invoke<CatalogView>("router_catalog", { accountId }),
+  modelSetInAuto: (accountId: string, modelId: string, on: boolean) => invoke<void>("model_set_in_auto", { accountId, modelId, on }),
+  routerSetPin: (accountId: string | null, modelId: string | null) => invoke<void>("router_set_pin", { accountId, modelId }),
+  routerSetFallbackModel: (accountId: string | null, modelId: string | null) => invoke<void>("router_set_fallback_model", { accountId, modelId }),
+  routerSetPinFallback: (on: boolean) => invoke<void>("router_set_pin_fallback", { on }),
+  routerSetPinPipeline: (on: boolean) => invoke<void>("router_set_pin_pipeline", { on }),
   routerSetStrategy: (strategy: Strategy) => invoke<void>("router_set_strategy", { strategy }),
   routerSetAllowPaid: (allow: boolean) => invoke<void>("router_set_allow_paid", { allow }),
   routerSimulate429: (mode?: AutoMode, cooldownSecs?: number) => invoke<boolean>("router_simulate_429", { mode, cooldownSecs }),
@@ -496,6 +570,9 @@ export const events = {
   onPill: (cb: (p: RouterPill | null) => void): Promise<UnlistenFn> => listen<RouterPill | null>("router:pill", (e) => cb(e.payload)),
   onFailover: (cb: (e: FailoverEvent) => void): Promise<UnlistenFn> => listen<FailoverEvent>("router:failover", (e) => cb(e.payload)),
   onQuota: (cb: () => void): Promise<UnlistenFn> => listen("router:quota", () => cb()),
+  onModels: (cb: (e: { accountId: string; ok: boolean; count?: number; error?: string }) => void): Promise<UnlistenFn> =>
+    listen<{ accountId: string; ok: boolean; count?: number; error?: string }>("router:models", (e) => cb(e.payload)),
+  onFallback: (cb: (e: { account: string; model: string }) => void): Promise<UnlistenFn> => listen<{ account: string; model: string }>("router:fallback", (e) => cb(e.payload)),
   onExecStarted: (cb: (e: ExecStarted) => void): Promise<UnlistenFn> => listen<ExecStarted>("exec:started", (e) => cb(e.payload)),
   onExecOutput: (cb: (e: ExecOutput) => void): Promise<UnlistenFn> => listen<ExecOutput>("exec:output", (e) => cb(e.payload)),
   onExecFinished: (cb: (e: ExecFinished) => void): Promise<UnlistenFn> => listen<ExecFinished>("exec:finished", (e) => cb(e.payload)),

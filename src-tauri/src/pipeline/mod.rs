@@ -315,7 +315,7 @@ struct Progress {
 
 async fn agent_round(d: &PipelineDeps, rc: &Rc, messages: Vec<ChatMessage>, turns: usize) -> Result<(Vec<ChatMessage>, String), Stop> {
     let registry = d.tools.without(&[TOOL_PUSH, TOOL_OPEN_PR, "github_create_issues", "github_comment"]);
-    let cfg = AgentConfig { mode: AutoMode::Coding, max_turns: turns, max_tokens: None, approver: Some(d.approver.clone()), policy: Some(d.policy.clone()), audit: Some(d.audit.clone()), cards: None };
+    let cfg = AgentConfig { mode: AutoMode::Coding, pin: crate::router::Pin::for_pipeline(&d.db), max_turns: turns, max_tokens: None, approver: Some(d.approver.clone()), policy: Some(d.policy.clone()), audit: Some(d.audit.clone()), cards: None };
     let ctx = rc.tool_ctx();
     let (events, db, rid) = (d.events.clone(), d.db.clone(), rc.run_id.clone());
     let emit = move |ev: AgentEvent| {

@@ -12,12 +12,14 @@ mod cards;
 mod connectors;
 mod index_store;
 mod pipeline;
+mod catalog;
 mod providers;
 mod worktrees;
 pub use index_store::{FileMeta, FileRow, IndexOp, IndexTotals, LangCount, RunRow, StoredChunk};
 pub use connectors::{BindingRow, InstancePatch, InstanceRow, NewInstance};
 pub use pipeline::{IssueMeta, RunPatch, RunRow as IssueRunRow, ACTIVE_PHASES};
 pub use worktrees::WorktreeRow;
+pub use catalog::{CatalogRow, CatalogState};
 pub use providers::{AccountRow, AuditEntry, ModelRow, NewAccount, NewModel};
 
 const SCHEMA_V1: &str = include_str!("schema.sql");
@@ -27,7 +29,8 @@ const SCHEMA_V4: &str = include_str!("schema_v4.sql");
 const SCHEMA_V5: &str = include_str!("schema_v5.sql");
 const SCHEMA_V6: &str = include_str!("schema_v6.sql");
 const SCHEMA_V7: &str = include_str!("schema_v7.sql");
-const LATEST_VERSION: i64 = 7;
+const SCHEMA_V8: &str = include_str!("schema_v8.sql");
+const LATEST_VERSION: i64 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -406,7 +409,13 @@ fn migrate(conn: &mut Connection) -> DbResult<()> {
         tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
-    debug_assert_eq!(LATEST_VERSION, 7);
+    if version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V8)?;
+        tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
+    debug_assert_eq!(LATEST_VERSION, 8);
     Ok(())
 }
 
@@ -448,7 +457,29 @@ mod tests {
         // Seeding then fills the same accounts rather than duplicating them.
         crate::router::seed::seed_defaults(&db).unwrap();
         assert_eq!(db.list_accounts().unwrap().iter().filter(|a| a.kind == "gemini").count(), 1);
-        assert!(db.find_model("g", "gemini-3.8-flash").unwrap().is_some());
+        // Seeds no longer carry model ids: those come from the live provider listing.
+        assert!(db.list_models().unwrap().iter().all(|m| m.model_id == "mock-1"));
+    }
+
+    #[test]
+    fn v7_database_upgrades_to_v8_keeping_models_available_and_marking_typed_ones_manual() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (sql, v) in [(SCHEMA_V1, 1), (SCHEMA_V2, 2), (SCHEMA_V3, 3), (SCHEMA_V4, 4), (SCHEMA_V5, 5), (SCHEMA_V6, 6), (SCHEMA_V7, 7)] {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+        conn.execute("INSERT INTO provider_accounts (id, kind, label, tier, created_at) VALUES ('a','openai_compat','x','free',1)", []).unwrap();
+        for (id, note) in [("m1", "Entered by you."), ("m2", "seeded")] {
+            conn.execute("INSERT INTO model_quotas (id, account_id, model_id, display_name, window_type, limit_count, capabilities_json, roles_json, priority, source_note) VALUES (?1,'a',?1,?1,'rpd',5,'{}','[]',10,?2)", rusqlite::params![id, note]).unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        assert_eq!(db.info().unwrap().schema_version, LATEST_VERSION);
+        let (m1, m2) = (db.get_model("m1").unwrap(), db.get_model("m2").unwrap());
+        assert_eq!((m1.available, m1.manual, m2.available, m2.manual), (true, true, true, false));
+        db.replace_catalog("a", &[], 5).unwrap();
+        assert_eq!(db.catalog_state("a").unwrap().fetched_at, 5);
     }
 
     #[test]

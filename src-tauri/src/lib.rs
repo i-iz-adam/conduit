@@ -72,6 +72,11 @@ pub fn run() {
                 cards: Some(cards.clone()),
             });
             // Runs that were active when the app closed are marked `interrupted`; nothing restarts on its own.
+            // Refresh stale provider model lists in the background (cached for hours, so restarts do not refetch).
+            {
+                let router = router.clone();
+                tauri::async_runtime::spawn(async move { router.refresh_stale().await });
+            }
             pipeline.recover();
             let poll = Arc::new(pipeline::poller::PollState::default());
             pipeline::poller::spawn_loop(pipeline.clone(), poll.clone());
@@ -108,6 +113,15 @@ pub fn run() {
             ipc::providers::provider_set_key,
             ipc::providers::provider_clear_key,
             ipc::providers::provider_test,
+            ipc::providers::provider_presets,
+            ipc::providers::provider_refresh_models,
+            ipc::providers::provider_refresh_all,
+            ipc::providers::router_catalog,
+            ipc::providers::model_set_in_auto,
+            ipc::providers::router_set_pin,
+            ipc::providers::router_set_fallback_model,
+            ipc::providers::router_set_pin_fallback,
+            ipc::providers::router_set_pin_pipeline,
             ipc::providers::provider_set_enabled,
             ipc::providers::provider_delete,
             ipc::providers::model_set_enabled,

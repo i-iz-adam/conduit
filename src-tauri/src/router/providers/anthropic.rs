@@ -1,7 +1,7 @@
 //! Anthropic Messages API client (streaming + tool use).
 
 use super::http::{client, error_from_response, join_url, rate_info, transport, IDLE_TIMEOUT};
-use super::{Provider, ProviderError, TestReport};
+use super::{listing, DiscoveredModel, Provider, ProviderError, TestReport};
 use crate::router::sse::SseDecoder;
 use crate::router::types::*;
 use async_trait::async_trait;
@@ -184,6 +184,29 @@ impl Provider for AnthropicClient {
         let v: Value = resp.json().await.map_err(transport)?;
         let models: Vec<String> = v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
         Ok(TestReport { ok: true, message: format!("Connected ({} models listed)", models.len()), models })
+    }
+
+    async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..8 {
+            let mut rb = self.http.get(join_url(&self.base_url, "v1/models")).query(&[("limit", "1000")]).header("x-api-key", &self.key).header("anthropic-version", VERSION);
+            if let Some(a) = &after {
+                rb = rb.query(&[("after_id", a.as_str())]);
+            }
+            let resp = rb.send().await.map_err(transport)?;
+            if !resp.status().is_success() {
+                return Err(error_from_response(resp).await);
+            }
+            let v: Value = resp.json().await.map_err(transport)?;
+            let (page, next) = listing::parse_anthropic_page(&v);
+            out.extend(page);
+            match next {
+                Some(a) => after = Some(a),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 }
 
