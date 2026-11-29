@@ -6,6 +6,7 @@
 //! model must go through `agent::github_tools`, which labels it and redacts secrets.
 
 pub mod client;
+pub mod patch;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
@@ -268,6 +269,21 @@ pub struct PullCreated {
     pub draft: bool,
 }
 
+/// Just enough of a pull request to know whether one already exists for a branch.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PullSummary {
+    pub number: u64,
+    pub url: String,
+    /// `open` | `closed`
+    pub state: String,
+    pub draft: bool,
+    pub merged: bool,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommentCreated {
@@ -350,6 +366,15 @@ pub trait GithubApi: Send + Sync {
     async fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> GhResult<CommentCreated>;
     async fn submit_review(&self, repo: &RepoRef, number: u64, review: &NewReview) -> GhResult<()>;
     async fn merge_pull(&self, repo: &RepoRef, number: u64, req: &MergeRequest) -> GhResult<MergeOutcome>;
+    /// The pull request whose head is `head_ref` (a branch of this repository), preferring an open one. Used to make
+    /// "open a PR" idempotent: a second attempt finds the first instead of creating a duplicate.
+    async fn find_pull_by_head(&self, _repo: &RepoRef, _head_ref: &str) -> GhResult<Option<PullSummary>> {
+        Err(GhError::Invalid("this GitHub client cannot look up pull requests by branch".into()))
+    }
+    /// Takes a draft pull request out of draft (GitHub only offers this through GraphQL).
+    async fn mark_ready(&self, _repo: &RepoRef, _number: u64) -> GhResult<()> {
+        Err(GhError::Invalid("this GitHub client cannot mark pull requests ready for review".into()))
+    }
     /// Rate-limit headers of the most recent response, if any request has been made.
     fn rate(&self) -> Option<RateLimit> {
         None

@@ -6,6 +6,7 @@ pub mod events;
 pub mod exec;
 pub mod git;
 pub mod index;
+pub mod pipeline;
 pub mod ipc;
 pub mod router;
 pub mod scope;
@@ -55,6 +56,26 @@ pub fn run() {
                 Arc::new(router::providers::DefaultFactory),
                 events.clone(),
             ));
+            let pipeline = pipeline::PipelineService::new(pipeline::PipelineDeps {
+                db: database.clone(),
+                connectors: connectors.clone(),
+                backend: router.clone(),
+                tools: tools.clone(),
+                exec: exec.clone(),
+                gate: gate.clone(),
+                index: index.clone(),
+                events: events.clone(),
+                approver: approvals.clone(),
+                policy: database.clone(),
+                audit: database.clone(),
+                pusher: Arc::new(agent::push_tools::RealPusher { conn: connectors.clone() }),
+                cards: Some(cards.clone()),
+            });
+            // Runs that were active when the app closed are marked `interrupted`; nothing restarts on its own.
+            pipeline.recover();
+            let poll = Arc::new(pipeline::poller::PollState::default());
+            pipeline::poller::spawn_loop(pipeline.clone(), poll.clone());
+            let preview = pipeline::preview::PreviewService::new(exec.clone(), events.clone(), dir.join("cargo-target-preview"));
             app.manage(ipc::AppState {
                 db: database,
                 profile: profile(),
@@ -70,6 +91,9 @@ pub fn run() {
                 index: index.clone(),
                 cards,
                 connectors,
+                pipeline,
+                poll,
+                preview,
             });
             // Resume indexing and watching for the workspace that was open last time.
             ipc::index::activate_stored(index, app.state::<ipc::AppState>().db.clone());
@@ -139,7 +163,33 @@ pub fn run() {
             ipc::connectors::workspace_repo_set,
             ipc::connectors::github_list_issues,
             ipc::connectors::github_pin,
+            ipc::pipeline::pipeline_start,
+            ipc::pipeline::pipeline_list,
+            ipc::pipeline::pipeline_resume,
+            ipc::pipeline::pipeline_cancel,
+            ipc::pipeline::pipeline_address_review,
+            ipc::pipeline::pipeline_forget,
+            ipc::pipeline::autopilot_get,
+            ipc::pipeline::autopilot_set,
+            ipc::pipeline::autopilot_poll_now,
+            ipc::pipeline::issues_sync,
+            ipc::pipeline::issues_indexed,
+            ipc::pipeline::issues_search,
+            ipc::pipeline::issue_pin,
+            ipc::pipeline::preview_start,
+            ipc::pipeline::preview_stop,
+            ipc::pipeline::preview_status,
+            ipc::pipeline::github_pr_get,
+            ipc::pipeline::github_pr_review,
+            ipc::pipeline::github_pr_ready,
+            ipc::pipeline::github_pr_merge,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Conduit");
+        .build(tauri::generate_context!())
+        .expect("error while building Conduit")
+        .run(|app, event| {
+            // A preview build must not outlive the app (it would keep the worktree folder locked on Windows).
+            if let tauri::RunEvent::Exit = event {
+                app.state::<ipc::AppState>().preview.stop();
+            }
+        });
 }

@@ -4,6 +4,7 @@ import { ipc, type ConnectorInstance, type IssueSummary } from "../../lib/ipc";
 import { useToasts } from "../../stores/toasts";
 import { useApp } from "../../stores/app";
 import { connectorErr } from "../../stores/connectors";
+import { usePipeline } from "../../stores/pipeline";
 import { inputCls } from "../ui/Modal";
 
 /** Read-only look at the workspace repo's issues. "Pin to Workbench" puts the issue on the canvas as a card. */
@@ -14,6 +15,8 @@ export function IssueBrowser({ enabled }: { enabled: ConnectorInstance[] }) {
   const [instance, setInstance] = useState<string>("");
   const [issues, setIssues] = useState<IssueSummary[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const runs = usePipeline((s) => s.runs);
+  const assign = usePipeline((s) => s.assign);
 
   const load = async () => {
     setBusy(true);
@@ -42,7 +45,7 @@ export function IssueBrowser({ enabled }: { enabled: ConnectorInstance[] }) {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="text-xs font-semibold text-white">Issues in this workspace's repository</div>
-          <div className="text-[11px] text-slate-400">Read-only. The agent reads them with its own tools; this is the same data.</div>
+          <div className="text-[11px] text-slate-400">Assign sends an issue through the worktree, agent, verification and draft-PR loop.</div>
         </div>
         <div className="flex items-center gap-2">
           {enabled.length > 1 && (
@@ -68,7 +71,15 @@ export function IssueBrowser({ enabled }: { enabled: ConnectorInstance[] }) {
               </div>
               <div className="flex shrink-0 gap-1.5">
                 <button onClick={() => void pin(i.number)} className="flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] text-slate-300 hover:bg-white/5"><Pin className="h-3 w-3" /> Pin to Workbench</button>
-                <button disabled title="Spawning a worktree and the agent from an issue arrives in Slice 6" className="rounded-md border border-indigo-500/20 px-2 py-1 text-[10px] text-indigo-300/50">Assign to Conduit</button>
+                {(() => {
+                  const r = runs.find((x) => x.issueNumber === i.number);
+                  const working = !!r && ["queued", "preparing", "implementing", "verifying", "committing", "pushing", "opening_pr", "addressing"].includes(r.phase);
+                  return (
+                    <button disabled={working} onClick={() => void assign(i.number, instance || undefined)} title="Worktree, agent, verification, push and a DRAFT pull request (each external step asks first)" className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50">
+                      {working ? `Working (${r!.phase})` : r?.prNumber ? `PR #${r.prNumber}` : r ? `Run: ${r.phase} (retry)` : "⚡ Assign to Conduit"}
+                    </button>
+                  );
+                })()}
               </div>
             </div>
           ))}

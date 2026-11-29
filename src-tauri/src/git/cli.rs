@@ -43,11 +43,12 @@ const MAX_STDOUT: usize = 8 * 1024 * 1024;
 /// Options that make git predictable for a program rather than a person.
 const BASE_ARGS: [&str; 6] = ["-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false"];
 
-fn command(cwd: &Path, args: &[&str]) -> Command {
+fn command(cwd: &Path, args: &[&str], extra_env: &[(String, String)]) -> Command {
     let mut c = Command::new("git");
     c.args(BASE_ARGS).args(args).current_dir(crate::scope::display_path(cwd));
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C").env("LANGUAGE", "C");
     c.env("GCM_INTERACTIVE", "never").env("GIT_EDITOR", "true").env("GIT_PAGER", "cat");
+    c.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -59,8 +60,14 @@ fn command(cwd: &Path, args: &[&str]) -> Command {
 
 /// Runs git and returns its output whatever the exit code; only spawn/timeout failures are errors.
 pub fn run_git_raw(cwd: &Path, args: &[&str], timeout: Duration, max_bytes: usize) -> GitResult<GitOutput> {
+    run_git_raw_env(cwd, args, &[], timeout, max_bytes)
+}
+
+/// Like `run_git_raw` with extra environment variables. This is how a credential reaches git without ever being part
+/// of argv (visible in the process list) or of a URL (stored in `.git/config`, shown in errors).
+pub fn run_git_raw_env(cwd: &Path, args: &[&str], extra_env: &[(String, String)], timeout: Duration, max_bytes: usize) -> GitResult<GitOutput> {
     let label = args.first().copied().unwrap_or("").to_string();
-    let mut child = command(cwd, args).spawn().map_err(|e| match e.kind() {
+    let mut child = command(cwd, args, extra_env).spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => GitError::NotInstalled,
         _ => GitError::Io(format!("could not start git: {e}")),
     })?;

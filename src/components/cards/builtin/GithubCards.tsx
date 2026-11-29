@@ -2,6 +2,8 @@ import { Copy } from "lucide-react";
 import type { CardBodyProps } from "../registry";
 import { asText } from "../../../lib/cardData";
 import { useToasts } from "../../../stores/toasts";
+import { usePipeline } from "../../../stores/pipeline";
+import { useConnectors } from "../../../stores/connectors";
 
 const arr = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? (v as Record<string, unknown>[]) : []);
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.map(asText) : []);
@@ -34,12 +36,17 @@ export function GithubIssueCard({ card, compact }: CardBodyProps) {
   const labels = strs(d.labels);
   const comments = arr(d.comments);
   const push = useToasts((s) => s.push);
+  const assign = usePipeline((s) => s.assign);
+  const run = usePipeline((s) => s.runs.find((r) => r.issueNumber === Number(d.number)));
+  const alias = useConnectors((s) => (card.instanceId ? s.instances.find((i) => i.id === card.instanceId)?.alias : undefined));
   if (d.error) return <pre className="select-text whitespace-pre-wrap p-3 font-mono text-[11px] text-rose-300">{asText(d.error)}</pre>;
+  const working = !!run && ["queued", "preparing", "implementing", "verifying", "committing", "pushing", "opening_pr", "addressing"].includes(run.phase);
   return (
     <div className="space-y-2 p-3">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="font-mono text-[11px] text-cyan-300">{asText(d.repo)}#{asText(d.number)}</span>
         <Pill tone={asText(d.state) === "open" ? "emerald" : "slate"}>{asText(d.state)}</Pill>
+        {run && <Pill tone={run.phase === "done" || run.phase === "merged" ? "emerald" : run.phase === "failed" ? "rose" : run.phase === "attention" || run.phase === "interrupted" ? "amber" : "cyan"}>run: {run.phase}{run.prNumber ? ` · PR #${run.prNumber}` : ""}</Pill>}
         {labels.map((l) => <Pill key={l} tone="cyan">{l}</Pill>)}
       </div>
       <div className="font-mono text-[10px] text-slate-500">by {asText(d.author)}{strs(d.assignees).length > 0 && <> · assigned to {strs(d.assignees).join(", ")}</>}</div>
@@ -51,7 +58,7 @@ export function GithubIssueCard({ card, compact }: CardBodyProps) {
         </div>
       )}
       <div className="flex flex-wrap gap-1.5 pt-1">
-        <button disabled title="Arrives in Slice 6: spawns a worktree, runs the agent and opens a Draft PR" className="rounded-md border border-indigo-500/20 bg-indigo-500/10 px-2 py-1 text-[10px] font-semibold text-indigo-300/50">⚡ Assign to Conduit</button>
+        <button disabled={working || asText(d.state) !== "open"} onClick={() => void assign(Number(d.number), alias)} title="Creates a worktree, runs the agent, verifies, pushes the branch and opens a DRAFT pull request (each external step asks for approval)" className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] font-semibold text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-40">{working ? "⚡ Working…" : run?.prNumber ? "⚡ Open PR exists" : "⚡ Assign to Conduit"}</button>
         <CopyUrl url={asText(d.url)} />
         <button onClick={() => push("Pinned: this card is already on the Workbench and linkable to other cards", "cyan")} className="rounded-md border px-2 py-1 text-[10px] text-slate-300 hover:bg-white/5">Pin to Context</button>
       </div>
@@ -59,49 +66,4 @@ export function GithubIssueCard({ card, compact }: CardBodyProps) {
   );
 }
 
-const CHECK_TONE: Record<string, "emerald" | "rose" | "amber" | "slate"> = { success: "emerald", failure: "rose", pending: "amber", none: "slate", unknown: "slate" };
-
-/** `github.pr`: branches, CI state, files, reviews. Diff hunks and the review actions arrive with the Slice 6 PR Card. */
-export function GithubPrCard({ card, compact }: CardBodyProps) {
-  const d = card.data;
-  const checks = (d.checks ?? {}) as { state?: string; runs?: Record<string, unknown>[] };
-  const files = arr(d.files);
-  const reviews = arr(d.reviews);
-  const rc = arr(d.reviewComments);
-  if (d.error) return <pre className="select-text whitespace-pre-wrap p-3 font-mono text-[11px] text-rose-300">{asText(d.error)}</pre>;
-  const state = d.merged ? "merged" : d.draft ? "draft" : asText(d.state);
-  return (
-    <div className="space-y-2 p-3">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="font-mono text-[11px] text-cyan-300">{asText(d.repo)}#{asText(d.number)}</span>
-        <Pill tone={state === "open" ? "emerald" : state === "merged" ? "cyan" : "slate"}>{state}</Pill>
-        <Pill tone={CHECK_TONE[checks.state ?? "none"] ?? "slate"}>CI {checks.state ?? "none"}</Pill>
-        {d.mergeable === false && <Pill tone="rose">conflicts</Pill>}
-      </div>
-      <div className="font-mono text-[11px] text-slate-400"><span className="text-slate-200">{asText(d.headRef)}</span> → {asText(d.baseRef)} · <span className="text-emerald-300">+{asText(d.additions)}</span> <span className="text-rose-300">-{asText(d.deletions)}</span> in {asText(d.changedFiles)} files</div>
-      {!compact && (
-        <>
-          {(checks.runs ?? []).length > 0 && (
-            <div className="space-y-0.5">
-              {(checks.runs ?? []).slice(0, 6).map((r, i) => (
-                <div key={i} className="flex items-center gap-2 font-mono text-[10px] text-slate-400">
-                  <span className={r.conclusion === "success" ? "text-emerald-400" : r.conclusion ? "text-rose-400" : "text-amber-400"}>●</span>
-                  <span className="truncate">{asText(r.name)}</span><span className="ml-auto text-slate-600">{asText(r.conclusion ?? r.status)}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="max-h-28 select-text overflow-auto rounded-lg border bg-[#0B0D10] p-2 font-mono text-[10px] text-slate-400">
-            {files.map((f) => <div key={asText(f.filename)} className="flex gap-2"><span className="truncate">{asText(f.filename)}</span><span className="ml-auto shrink-0"><span className="text-emerald-300">+{asText(f.additions)}</span> <span className="text-rose-300">-{asText(f.deletions)}</span></span></div>)}
-            {d.filesTruncated ? <div className="text-amber-300/80">more files on GitHub</div> : null}
-          </div>
-          {(reviews.length > 0 || rc.length > 0) && <div className="font-mono text-[10px] text-slate-500">{reviews.map((r) => `${asText(r.author)}: ${asText(r.state).toLowerCase()}`).join(" · ")}{rc.length > 0 && ` · ${rc.length} inline comment${rc.length === 1 ? "" : "s"}`}</div>}
-        </>
-      )}
-      <div className="flex flex-wrap gap-1.5 pt-1">
-        <CopyUrl url={asText(d.url)} />
-        <span className="rounded-md border border-dashed px-2 py-1 text-[10px] text-slate-500">Approve / Request changes / Squash &amp; Merge: Slice 6</span>
-      </div>
-    </div>
-  );
-}
+export { GithubPrFull as GithubPrCard } from "./PrCard";

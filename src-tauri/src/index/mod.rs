@@ -7,6 +7,7 @@
 
 pub mod chunk;
 pub mod indexer;
+pub mod issues;
 pub mod redact;
 pub mod rules;
 pub mod search;

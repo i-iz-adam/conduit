@@ -76,6 +76,23 @@ function Detail({ d }: { d: ApprovalDetail }) {
         </div>
       );
     }
+    case "github_action": {
+      const x = d as Extract<ApprovalDetail, { kind: "github_action" }>;
+      const st = styleOf(x.instance.colorTag);
+      return (
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-200">
+            <span className="font-semibold">{x.title}</span>
+            <span className="text-slate-500">{x.repo}{x.number ? `#${x.number}` : ""} as</span>
+            <span className={`rounded-full border px-2 py-0.5 text-[10px] ${st.pill}`}>@github:{x.instance.alias}{x.instance.identity ? ` (${x.instance.identity})` : ""}</span>
+          </div>
+          <div className={`select-text space-y-0.5 rounded-lg border px-2.5 py-2 font-mono text-[11px] ${x.danger ? "border-rose-500/30 bg-rose-500/5 text-rose-100" : "bg-[#0B0D10] text-slate-300"}`}>{x.lines.map((l, i) => <div key={i} className="whitespace-pre-wrap">{l}</div>)}</div>
+          {x.body ? <div className="max-h-32 select-text overflow-auto whitespace-pre-wrap rounded-lg border bg-[#0B0D10] px-2.5 py-2 text-[11px] text-slate-200">{x.body}</div> : null}
+          {x.comments && x.comments.length > 0 && <div className="max-h-28 select-text space-y-0.5 overflow-auto font-mono text-[10px] text-slate-400">{x.comments.map((c, i) => <div key={i}><span className="text-cyan-300">{c.path}:{c.line}</span> {c.body}</div>)}</div>}
+          <div className="font-mono text-[10px] text-slate-500">leaves this machine once approved</div>
+        </div>
+      );
+    }
     default:
       return <pre className="max-h-40 overflow-auto rounded-lg border bg-[#0B0D10] p-2 font-mono text-[10px] text-slate-400">{JSON.stringify(d, null, 2)}</pre>;
   }

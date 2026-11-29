@@ -5,6 +5,7 @@ import { useConnectors } from "../stores/connectors";
 import { AddGithubModal } from "../components/connections/AddGithubModal";
 import { InstanceRow } from "../components/connections/InstanceRow";
 import { IssueBrowser } from "../components/connections/IssueBrowser";
+import { AutopilotPanel } from "../components/connections/AutopilotPanel";
 import { RepoField } from "../components/connections/RepoField";
 import { styleOf } from "../components/connections/colors";
 
@@ -69,6 +70,7 @@ export function ConnectionsView() {
                   </div>
                 )}
                 {list.map((i) => <InstanceRow key={i.id} inst={i} workspaceId={activeWorkspaceId} />)}
+                {enabledHere.length > 0 && <AutopilotPanel enabled={enabledHere} />}
                 {enabledHere.length > 0 && <IssueBrowser enabled={enabledHere} />}
               </>
             )}

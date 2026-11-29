@@ -11,10 +11,12 @@ use std::{
 mod cards;
 mod connectors;
 mod index_store;
+mod pipeline;
 mod providers;
 mod worktrees;
 pub use index_store::{FileMeta, FileRow, IndexOp, IndexTotals, LangCount, RunRow, StoredChunk};
 pub use connectors::{BindingRow, InstancePatch, InstanceRow, NewInstance};
+pub use pipeline::{IssueMeta, RunPatch, RunRow as IssueRunRow, ACTIVE_PHASES};
 pub use worktrees::WorktreeRow;
 pub use providers::{AccountRow, AuditEntry, ModelRow, NewAccount, NewModel};
 
@@ -24,7 +26,8 @@ const SCHEMA_V3: &str = include_str!("schema_v3.sql");
 const SCHEMA_V4: &str = include_str!("schema_v4.sql");
 const SCHEMA_V5: &str = include_str!("schema_v5.sql");
 const SCHEMA_V6: &str = include_str!("schema_v6.sql");
-const LATEST_VERSION: i64 = 6;
+const SCHEMA_V7: &str = include_str!("schema_v7.sql");
+const LATEST_VERSION: i64 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -397,7 +400,13 @@ fn migrate(conn: &mut Connection) -> DbResult<()> {
         tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
-    debug_assert_eq!(LATEST_VERSION, 6);
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V7)?;
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    debug_assert_eq!(LATEST_VERSION, 7);
     Ok(())
 }
 

@@ -4,6 +4,7 @@ import { TopBar } from "./components/shell/TopBar";
 import { ViewRouter } from "./views/ViewRouter";
 import { startTerminalEvents } from "./stores/terminal";
 import { startApprovalEvents } from "./stores/approvals";
+import { startPipelineEvents } from "./stores/pipeline";
 import { startWorktreeEvents } from "./stores/worktrees";
 import { ApprovalDock } from "./components/approvals/ApprovalDock";
 import { useApp } from "./stores/app";
@@ -19,7 +20,7 @@ export default function App() {
   useEffect(() => {
     let cleanup: Array<() => void> = [];
     let cancelled = false;
-    void Promise.all([startRouterEvents(), startChatEvents(), startTerminalEvents(), startApprovalEvents(), startWorktreeEvents(), startCardEvents(), startConnectorEvents()]).then((fns) => {
+    void Promise.all([startRouterEvents(), startChatEvents(), startTerminalEvents(), startApprovalEvents(), startWorktreeEvents(), startCardEvents(), startConnectorEvents(), startPipelineEvents()]).then((fns) => {
       if (cancelled) fns.forEach((f) => f()); else cleanup = fns;
     }).catch(() => undefined);
     return () => { cancelled = true; cleanup.forEach((f) => f()); };

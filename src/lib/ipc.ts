@@ -279,6 +279,34 @@ export interface ConnectorsState { instances: ConnectorInstance[]; workspaceId: 
 export interface AddGithubArgs { alias: string; label: string; colorTag: ColorTag; token: string; apiBase?: string; bindActive: boolean; makeDefault: boolean }
 export interface IssueSummary { number: number; title: string; state: string; labels: string[]; assignees: string[]; author: string; comments: number; url: string; createdAt: string; updatedAt: string }
 
+// ---- Slice 6: issue-to-PR runs, autopilot, issue memory, preview build, PR card
+export type RunPhase = "queued" | "preparing" | "implementing" | "verifying" | "committing" | "pushing" | "opening_pr" | "addressing" | "done" | "merged" | "attention" | "failed" | "cancelled" | "interrupted";
+export interface IssueRun {
+  id: string; workspaceId: string; issueNumber: number; instanceId: string | null; trigger: string; phase: RunPhase; detail: string; title: string;
+  branch: string; worktreeId: string | null; headSha: string; prNumber: number | null; prUrl: string; attempts: number; turns: number; rounds: number;
+  log: { ts: number; msg: string }[]; createdAt: number; updatedAt: number;
+}
+export interface AutopilotConfig { enabled: boolean; intervalSecs: number; instance: string | null; label: string }
+export interface PollReport { workspaceId: string; at: number; found: number; started: number[]; known: number; error: string | null }
+export interface AutopilotView { config: AutopilotConfig; last: PollReport | null; terminalIsAuto: boolean; fileWriteIsAuto: boolean }
+export interface SyncReport { listed: number; fetched: number; removed: number; unchanged: number; deferred: number; indexedTotal: number }
+export interface IssueMeta { number: number; instanceId: string; title: string; state: string; labels: string[]; author: string; url: string; updatedAt: string; pinned: boolean }
+export interface IssueHit { number: number; title: string; state: string; labels: string[]; url: string; updatedAt: string; pinned: boolean; score: number; snippet: string }
+export interface PreviewInfo { running: boolean; worktreeId: string | null; runId: string | null; startedAt: number | null; stage: string; message: string }
+export interface PatchLine { kind: "ctx" | "add" | "del"; oldNo: number | null; newNo: number | null; text: string }
+export interface PatchHunk { header: string; lines: PatchLine[] }
+export interface PrFileView { filename: string; status: string; additions: number; deletions: number; hunks: PatchHunk[]; patchOmitted: boolean }
+export interface PrCheckRun { name: string; status: string; conclusion: string | null; url: string }
+export interface PrDetail {
+  number: number; title: string; state: string; draft: boolean; merged: boolean; mergeable: boolean | null; mergeableState: string;
+  headRef: string; headSha: string; baseRef: string; author: string; body: string; url: string; additions: number; deletions: number; changedFiles: number;
+  filesTruncated: boolean; checks: { state: string; runs: PrCheckRun[] };
+  reviewComments: { author: string; path: string; line: number | null; body: string; url: string }[];
+  reviews: { author: string; state: string; body: string }[];
+}
+export interface PrView { repo: string; pr: PrDetail; files: PrFileView[]; run: IssueRun | null; runActive: boolean; worktreeId: string | null; preview: PreviewInfo }
+export interface InlineDraft { path: string; line: number; body: string }
+
 export type ToolTier = "auto" | "card" | "deny";
 export type ToolCategory = "read" | "file_write" | "terminal" | "git" | "github";
 export interface PolicyView { fileWrite: ToolTier; terminal: ToolTier; git: ToolTier; github: ToolTier }
@@ -289,6 +317,7 @@ export type ApprovalDetail =
   | { kind: "verify"; steps: { name: string; argv: string[]; cwd: string }[]; includeBuild: boolean }
   | { kind: "commit"; branch: string; message: string; files: { code: string; path: string }[] }
   | { kind: "github"; action: "comment"; repo: string; number: number; body: string; instance: { alias: string; colorTag: ColorTag; identity: string } }
+  | { kind: "github_action"; action: "push" | "open_pr" | "review" | "merge" | "ready"; title: string; repo: string; number?: number; lines: string[]; body?: string; comments?: { path: string; line: number; body: string }[]; danger?: boolean; instance: { alias: string; colorTag: ColorTag; identity: string } }
   | { kind?: string; [k: string]: unknown };
 
 export interface ApprovalRequest {
@@ -435,6 +464,26 @@ export const ipc = {
   workspaceRepoSet: (workspaceId: string, repo: string | null) => invoke<RepoView | null>("workspace_repo_set", { workspaceId, repo }),
   githubListIssues: (labels: string[], issueState = "open", instance?: string) => invoke<IssueSummary[]>("github_list_issues", { issueState, labels, limit: 30, instance: instance ?? null }),
   githubPin: (number: number, instance?: string) => invoke<string>("github_pin", { number, instance: instance ?? null }),
+  pipelineStart: (issueNumber: number, instance?: string) => invoke<IssueRun>("pipeline_start", { issueNumber, instance: instance ?? null }),
+  pipelineList: () => invoke<IssueRun[]>("pipeline_list"),
+  pipelineResume: (runId: string) => invoke<IssueRun>("pipeline_resume", { runId }),
+  pipelineCancel: (runId: string) => invoke<boolean>("pipeline_cancel", { runId }),
+  pipelineForget: (runId: string) => invoke<void>("pipeline_forget", { runId }),
+  pipelineAddressReview: (prNumber: number, instance?: string) => invoke<IssueRun>("pipeline_address_review", { prNumber, instance: instance ?? null }),
+  autopilotGet: () => invoke<AutopilotView>("autopilot_get"),
+  autopilotSet: (config: AutopilotConfig) => invoke<AutopilotView>("autopilot_set", { config }),
+  autopilotPollNow: () => invoke<PollReport>("autopilot_poll_now"),
+  issuesSync: (instance?: string) => invoke<SyncReport>("issues_sync", { instance: instance ?? null }),
+  issuesIndexed: () => invoke<IssueMeta[]>("issues_indexed"),
+  issuesSearch: (query: string, limit?: number) => invoke<IssueHit[]>("issues_search", { query, limit: limit ?? null }),
+  issuePin: (number: number, pinned: boolean) => invoke<boolean>("issue_pin", { number, pinned }),
+  previewStart: (worktreeId: string) => invoke<PreviewInfo>("preview_start", { worktreeId }),
+  previewStop: () => invoke<boolean>("preview_stop"),
+  previewStatus: () => invoke<PreviewInfo>("preview_status"),
+  githubPrGet: (number: number, instance?: string) => invoke<PrView>("github_pr_get", { number, instance: instance ?? null }),
+  githubPrReview: (args: Record<string, unknown>) => invoke<string>("github_pr_review", { args }),
+  githubPrReady: (args: Record<string, unknown>) => invoke<string>("github_pr_ready", { args }),
+  githubPrMerge: (args: Record<string, unknown>) => invoke<string>("github_pr_merge", { args }),
   auditRecent: (limit?: number) => invoke<AuditEntry[]>("audit_recent", { limit }),
 };
 
@@ -460,5 +509,10 @@ export const events = {
   onCardRemove: (cb: (id: string) => void): Promise<UnlistenFn> => listen<{ id: string }>("card:remove", (e) => cb(e.payload.id)),
   onCardCleared: (cb: (sessionId: string) => void): Promise<UnlistenFn> => listen<{ sessionId: string }>("card:cleared", (e) => cb(e.payload.sessionId)),
   onConnectorsChanged: (cb: () => void): Promise<UnlistenFn> => listen("connectors:changed", () => cb()),
+  onPipelineUpdate: (cb: (run: IssueRun) => void): Promise<UnlistenFn> => listen<{ run: IssueRun }>("pipeline:update", (e) => cb(e.payload.run)),
+  onPipelineChanged: (cb: () => void): Promise<UnlistenFn> => listen("pipeline:changed", () => cb()),
+  onPipelineEvent: (cb: (e: { runId: string; event: { type?: string; name?: string } }) => void): Promise<UnlistenFn> => listen("pipeline:event", (e) => cb(e.payload as never)),
+  onAutopilotStatus: (cb: (r: PollReport) => void): Promise<UnlistenFn> => listen<{ report: PollReport }>("autopilot:status", (e) => cb(e.payload.report)),
+  onPreviewState: (cb: (p: PreviewInfo) => void): Promise<UnlistenFn> => listen<{ preview: PreviewInfo }>("preview:state", (e) => cb(e.payload.preview)),
   onChat: (cb: (e: ChatEventPayload) => void): Promise<UnlistenFn> => listen<ChatEventPayload>("chat:event", (e) => cb(e.payload)),
 };

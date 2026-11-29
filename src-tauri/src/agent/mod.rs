@@ -9,6 +9,9 @@ pub mod fs_tools;
 pub mod git_tools;
 pub mod github_tools;
 pub mod index_tools;
+pub mod issue_tools;
+pub mod push_tools;
+pub mod review_tools;
 pub mod tools;
 
 use crate::cards::{generic_draft, CardDraft, CardInput, CardMode, CardRun, CardScope};
@@ -118,6 +121,10 @@ impl ToolRegistry {
         v
     }
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> { self.tools.get(name) }
+    /// A copy without the named tools (a pipeline run must not be able to push or open pull requests on its own).
+    pub fn without(&self, names: &[&str]) -> ToolRegistry {
+        ToolRegistry { tools: self.tools.iter().filter(|(k, _)| !names.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect() }
+    }
     pub fn is_empty(&self) -> bool { self.tools.is_empty() }
 }
 
@@ -206,9 +213,9 @@ fn short_args(v: &Value) -> String {
 /// One tool call: validate -> policy tier -> (approval card) -> execute, auditing every decision.
 /// `(ok, output, preview)`; the preview is `Some` only when the tool really executed (not when it was denied,
 /// blocked or rejected its arguments), because only executed calls can become cards.
-type Executed = (bool, String, Option<Preview>);
+pub(crate) type Executed = (bool, String, Option<Preview>);
 
-async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx: &ToolContext, emit: &(dyn Fn(AgentEvent) + Send + Sync)) -> Executed {
+pub(crate) async fn execute_call(t: &Arc<dyn Tool>, call: &ToolCall, cfg: &AgentConfig, ctx: &ToolContext, emit: &(dyn Fn(AgentEvent) + Send + Sync)) -> Executed {
     let name = call.name.as_str();
     let audit = |action: &str, status: &str| {
         if let Some(a) = &cfg.audit {

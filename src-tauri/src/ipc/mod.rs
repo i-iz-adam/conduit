@@ -4,6 +4,7 @@ pub mod cards;
 pub mod chat;
 pub mod connectors;
 pub mod index;
+pub mod pipeline;
 pub mod providers;
 pub mod worktree;
 
@@ -33,6 +34,9 @@ pub struct AppState {
     pub index: Arc<crate::index::IndexService>,
     pub cards: Arc<crate::cards::CardBus>,
     pub connectors: Arc<crate::connectors::ConnectorRegistry>,
+    pub pipeline: Arc<crate::pipeline::PipelineService>,
+    pub poll: Arc<crate::pipeline::poller::PollState>,
+    pub preview: Arc<crate::pipeline::preview::PreviewService>,
 }
 
 /// Forwards backend events to the WebView.

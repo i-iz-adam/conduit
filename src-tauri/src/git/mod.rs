@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod diff;
+pub mod push;
 pub mod status;
 pub mod worktree;
 

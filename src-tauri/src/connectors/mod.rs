@@ -190,6 +190,15 @@ pub struct ResolvedGithub {
     pub repo: RepoRef,
 }
 
+/// What `git push` needs. Holds the token, so it is deliberately not `Debug`/`Serialize` and never leaves Rust.
+pub struct PushAuth {
+    pub instance: InstanceRow,
+    pub repo: RepoRef,
+    pub token: String,
+    /// `https://<host>/<owner>/<repo>.git`, without credentials.
+    pub remote_url: String,
+}
+
 pub struct AddGithub {
     pub alias: String,
     pub label: String,
@@ -473,6 +482,20 @@ impl ConnectorRegistry {
         let api = self.factory.build(&api_base_of(row), &token)?;
         self.clients.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id.clone(), api.clone());
         Ok(api)
+    }
+
+    /// Alias of an instance by id (a run remembers which connection it started with).
+    pub fn alias_of(&self, instance_id: &str) -> Option<String> {
+        self.db.get_instance(instance_id).ok().flatten().map(|i| i.alias)
+    }
+
+    /// Credentials for pushing this workspace's repo. Sync (database + keyring): call from a blocking context.
+    pub fn push_auth(&self, workspace_id: &str, alias: Option<&str>) -> ConnResult<PushAuth> {
+        let instance = self.resolve_instance(workspace_id, GITHUB, alias)?;
+        let repo = self.repo_for(workspace_id)?;
+        let token = self.vault.get(&instance.keyring_key)?.ok_or_else(|| ConnectorError::NoToken(instance.alias.clone()))?;
+        let remote_url = crate::git::push::remote_url(&api_base_of(&instance), &repo.owner, &repo.name).map_err(ConnectorError::Invalid)?;
+        Ok(PushAuth { instance, repo, token, remote_url })
     }
 
     /// Everything a GitHub call needs for this workspace: the chosen instance, its client and the repo.

@@ -6,6 +6,7 @@ import { FileDiffCard } from "../components/diff/DiffView";
 import { WorktreePanel } from "../components/director/WorktreePanel";
 import { VerifyCard } from "../components/director/VerifyCard";
 import { TerminalPanel } from "../components/director/TerminalPanel";
+import { RunsPanel } from "../components/director/RunsPanel";
 
 function CommitBar() {
   const { selectedId, worktrees, diff, commit } = useWorktrees();
@@ -52,6 +53,7 @@ export function DirectorView() {
         <WorktreePanel />
         <section className="workbench-grid min-w-0 flex-1 overflow-y-auto p-5">
           {!ws && <div className="font-mono text-xs text-slate-500">Open a workspace folder with the switcher first.</div>}
+          {ws && <div className="mx-auto mb-4 max-w-4xl"><RunsPanel /></div>}
           {ws && !wt && <div className="font-mono text-xs text-slate-500">Create or select a worktree on the left.</div>}
           {wt && (
             <div className="mx-auto max-w-4xl space-y-4">

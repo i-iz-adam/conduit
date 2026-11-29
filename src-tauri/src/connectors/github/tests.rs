@@ -347,3 +347,58 @@ async fn a_merge_blocked_because_the_head_moved_is_a_clear_rejection() {
     let e = c.merge_pull(&repo(), 12, &MergeRequest { method: MergeMethod::Squash, expected_head_sha: Some("old".into()), commit_title: None }).await.unwrap_err();
     assert!(matches!(&e, GhError::Rejected(m) if m.contains("Head branch was modified")), "{e:?}");
 }
+
+// ------------------------------------------------------------------ Slice 6: lookup by branch, ready for review
+
+#[tokio::test]
+async fn find_pull_by_head_asks_for_owner_colon_branch_and_prefers_an_open_one() {
+    let list = j!([
+        { "number": 3, "title": "old", "state": "closed", "draft": false, "merged_at": "2026-11-01T00:00:00Z", "html_url": "https://github.com/acme/conduit/pull/3", "head": { "ref": "conduit/issue-9", "sha": "aaa" } },
+        { "number": 8, "title": "new", "state": "open", "draft": true, "html_url": "https://github.com/acme/conduit/pull/8", "head": { "ref": "conduit/issue-9", "sha": "bbb" } },
+        { "number": 9, "title": "unrelated", "state": "open", "draft": false, "html_url": "u", "head": { "ref": "other", "sha": "ccc" } }
+    ]);
+    let srv = serve(vec![route("GET", "/repos/acme/conduit/pulls", vec![json(200, list)])]).await;
+    let c = OctocrabClient::new(&srv.base_url, TOKEN).unwrap();
+    let found = c.find_pull_by_head(&repo(), "conduit/issue-9").await.unwrap().unwrap();
+    assert_eq!((found.number, found.state.as_str(), found.draft, found.head_sha.as_str()), (8, "open", true, "bbb"));
+    let target = srv.recorded()[0].target.clone();
+    assert!(target.contains("head=acme%3Aconduit%2Fissue-9") && target.contains("state=all"), "{target}");
+}
+
+#[tokio::test]
+async fn find_pull_by_head_returns_none_and_adopts_nothing_a_server_ignored_the_filter_for() {
+    let srv = serve(vec![route("GET", "/repos/acme/conduit/pulls", vec![json(200, j!([{ "number": 9, "title": "x", "state": "open", "head": { "ref": "other", "sha": "c" } }]))])]).await;
+    let c = OctocrabClient::new(&srv.base_url, TOKEN).unwrap();
+    assert_eq!(c.find_pull_by_head(&repo(), "conduit/issue-9").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn mark_ready_sends_the_graphql_mutation_only_for_drafts() {
+    let draft = j!({ "number": 8, "draft": true, "node_id": "PR_kwDOabc", "head": { "ref": "b", "sha": "s" } });
+    let srv = serve(vec![
+        route("GET", "/repos/acme/conduit/pulls/8", vec![json(200, draft)]),
+        route("POST", "/graphql", vec![json(200, j!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }))]),
+        route("GET", "/repos/acme/conduit/pulls/9", vec![json(200, j!({ "number": 9, "draft": false, "head": { "ref": "b", "sha": "s" } }))]),
+    ])
+    .await;
+    let c = OctocrabClient::new(&srv.base_url, TOKEN).unwrap();
+    c.mark_ready(&repo(), 8).await.unwrap();
+    let post = srv.recorded().into_iter().find(|r| r.method == "POST").unwrap();
+    let body: Value = serde_json::from_str(&post.body).unwrap();
+    assert!(body["query"].as_str().unwrap().contains("markPullRequestReadyForReview"));
+    assert_eq!(body["variables"]["id"], "PR_kwDOabc");
+    c.mark_ready(&repo(), 9).await.unwrap();
+    assert_eq!(srv.count("POST", "/graphql"), 1, "an already-ready PR sends nothing");
+}
+
+#[tokio::test]
+async fn mark_ready_surfaces_graphql_errors() {
+    let srv = serve(vec![
+        route("GET", "/repos/acme/conduit/pulls/8", vec![json(200, j!({ "number": 8, "draft": true, "node_id": "X", "head": { "ref": "b", "sha": "s" } }))]),
+        route("POST", "/graphql", vec![json(200, j!({ "errors": [{ "message": "Resource not accessible by personal access token" }] }))]),
+    ])
+    .await;
+    let c = OctocrabClient::new(&srv.base_url, TOKEN).unwrap();
+    let e = c.mark_ready(&repo(), 8).await.unwrap_err();
+    assert!(matches!(e, GhError::Rejected(m) if m.contains("not accessible")));
+}

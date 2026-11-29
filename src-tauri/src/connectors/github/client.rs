@@ -304,6 +304,10 @@ struct RawPull {
     deletions: u64,
     #[serde(default)]
     changed_files: u64,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    node_id: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -582,6 +586,44 @@ impl GithubApi for OctocrabClient {
         }
         let m: M = serde_json::from_str(&r.body).map_err(|e| GhError::Parse(clean(&e.to_string())))?;
         Ok(MergeOutcome { merged: m.merged, sha: m.sha, message: clean(&m.message) })
+    }
+
+    async fn find_pull_by_head(&self, repo: &RepoRef, head_ref: &str) -> GhResult<Option<PullSummary>> {
+        let path = {
+            // Own scope: the serializer is not `Send` and must not live across an await.
+            let mut qs = url::form_urlencoded::Serializer::new(String::new());
+            qs.append_pair("head", &format!("{}:{head_ref}", repo.owner)).append_pair("state", "all").append_pair("per_page", "10");
+            repo_path(repo, &format!("/pulls?{}", qs.finish()))
+        };
+        let (raw, _): (Vec<RawPull>, Reply) = self.get_json(&path, &format!("look up pull requests of {head_ref}")).await?;
+        let mut all: Vec<PullSummary> = raw
+            .into_iter()
+            // The `head` filter is exact on GitHub; checking again protects against a proxy or an Enterprise quirk
+            // that ignores it (we would otherwise adopt an unrelated PR as ours).
+            .filter(|p| p.head.name == head_ref)
+            .map(|p| PullSummary { number: p.number, url: p.html_url, state: p.state, draft: p.draft, merged: p.merged || p.merged_at.is_some(), head_ref: p.head.name, head_sha: p.head.sha, title: p.title })
+            .collect();
+        all.sort_by_key(|p| (p.state != "open", std::cmp::Reverse(p.number)));
+        Ok(all.into_iter().next())
+    }
+
+    async fn mark_ready(&self, repo: &RepoRef, number: u64) -> GhResult<()> {
+        let (p, _): (RawPull, Reply) = self.get_json(&repo_path(repo, &format!("/pulls/{number}")), &format!("pull request #{number}")).await?;
+        if !p.draft {
+            return Ok(());
+        }
+        if p.node_id.is_empty() {
+            return Err(GhError::Parse("the pull request has no node_id".into()));
+        }
+        let body = json!({ "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }", "variables": { "id": p.node_id } });
+        // GitHub.com serves GraphQL at /graphql, Enterprise Server at /api/graphql; octocrab joins the base path for us.
+        let r = self.call("POST", "/graphql", Some(&body), &format!("mark #{number} ready for review")).await?;
+        let v: Value = serde_json::from_str(&r.body).map_err(|e| GhError::Parse(clean(&e.to_string())))?;
+        if let Some(errs) = v.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
+            let m = errs.iter().filter_map(|e| e.get("message").and_then(|m| m.as_str())).next().unwrap_or("GraphQL error");
+            return Err(GhError::Rejected(clean(m)));
+        }
+        Ok(())
     }
 
     fn rate(&self) -> Option<RateLimit> {

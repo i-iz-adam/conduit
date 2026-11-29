@@ -98,6 +98,9 @@ pub fn registry_with(deps: ToolDeps) -> ToolRegistry {
     r.register(Arc::new(crate::agent::github_tools::GithubGetIssue { conn: deps.connectors.clone() }));
     r.register(Arc::new(crate::agent::github_tools::GithubGetPr { conn: deps.connectors.clone() }));
     r.register(Arc::new(crate::agent::github_tools::GithubComment { conn: deps.connectors.clone() }));
+    r.register(Arc::new(crate::agent::issue_tools::SearchIssues { db: deps.db.clone() }));
+    r.register(Arc::new(crate::agent::push_tools::GitPush { conn: deps.connectors.clone(), pusher: Arc::new(crate::agent::push_tools::RealPusher { conn: deps.connectors.clone() }) }));
+    r.register(Arc::new(crate::agent::push_tools::GithubOpenPr { conn: deps.connectors.clone(), db: deps.db.clone() }));
     r
 }
 

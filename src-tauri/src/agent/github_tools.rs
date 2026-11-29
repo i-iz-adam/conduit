@@ -22,11 +22,11 @@ const MAX_COMMENT_CHARS: usize = 20_000;
 /// Keeps one tool result well under the agent's 20 000 character cap, so the JSON the card parses is never cut.
 const OUTPUT_BUDGET: usize = 16_000;
 
-fn red(s: &str) -> String {
+pub(crate) fn red(s: &str) -> String {
     redact(s).into_owned()
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -34,16 +34,16 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-fn workspace(ctx: &ToolContext) -> Result<&str, ToolError> {
+pub(crate) fn workspace(ctx: &ToolContext) -> Result<&str, ToolError> {
     ctx.workspace_id.as_deref().ok_or_else(|| ToolError("no workspace is open; open a folder first".into()))
 }
 
-fn instance_arg(args: &Value) -> Option<&str> {
+pub(crate) fn instance_arg(args: &Value) -> Option<&str> {
     args.get("instance").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
 }
 
 /// Models often send numbers as strings.
-fn number_arg(args: &Value, key: &str) -> Result<u64, ToolError> {
+pub(crate) fn number_arg(args: &Value, key: &str) -> Result<u64, ToolError> {
     let n = match args.get(key) {
         Some(Value::Number(n)) => n.as_u64(),
         Some(Value::String(s)) => s.trim().trim_start_matches('#').parse().ok(),
@@ -52,14 +52,14 @@ fn number_arg(args: &Value, key: &str) -> Result<u64, ToolError> {
     n.filter(|n| *n > 0).ok_or_else(|| ToolError(format!("`{key}` must be a positive number, for example 42")))
 }
 
-fn conn_err(e: ConnectorError) -> ToolError {
+pub(crate) fn conn_err(e: ConnectorError) -> ToolError {
     ToolError(e.to_string())
 }
 
-const INSTANCE_PARAM: &str = "Optional @alias of the GitHub connection to use. Only needed when the error says several are enabled.";
+pub(crate) const INSTANCE_PARAM: &str = "Optional @alias of the GitHub connection to use. Only needed when the error says several are enabled.";
 
 /// Resolves the instance and repo without any network access, for `prepare`.
-fn describe(reg: &ConnectorRegistry, ctx: &ToolContext, args: &Value, what: &str) -> Result<Preview, ToolError> {
+pub(crate) fn describe(reg: &ConnectorRegistry, ctx: &ToolContext, args: &Value, what: &str) -> Result<Preview, ToolError> {
     let ws = workspace(ctx)?;
     let inst = reg.resolve_instance(ws, GITHUB, instance_arg(args)).map_err(conn_err)?;
     let repo = reg.repo_for(ws).map_err(conn_err)?;
