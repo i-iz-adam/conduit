@@ -284,6 +284,20 @@ pub struct PullSummary {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct NewIssue {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueCreated {
+    pub number: u64,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommentCreated {
@@ -368,6 +382,9 @@ pub trait GithubApi: Send + Sync {
     async fn merge_pull(&self, repo: &RepoRef, number: u64, req: &MergeRequest) -> GhResult<MergeOutcome>;
     /// The pull request whose head is `head_ref` (a branch of this repository), preferring an open one. Used to make
     /// "open a PR" idempotent: a second attempt finds the first instead of creating a duplicate.
+    async fn create_issue(&self, _repo: &RepoRef, _new: &NewIssue) -> GhResult<IssueCreated> {
+        Err(GhError::Invalid("this GitHub client cannot create issues".into()))
+    }
     async fn find_pull_by_head(&self, _repo: &RepoRef, _head_ref: &str) -> GhResult<Option<PullSummary>> {
         Err(GhError::Invalid("this GitHub client cannot look up pull requests by branch".into()))
     }

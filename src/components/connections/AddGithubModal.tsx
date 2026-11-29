@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { ipc, type ColorTag } from "../../lib/ipc";
 import { Modal, inputCls, labelCls } from "../ui/Modal";
 import { useToasts } from "../../stores/toasts";
@@ -7,7 +7,10 @@ import { COLOR_ORDER, nextColor, styleOf } from "./colors";
 
 /** "Verify & Seal in Keyring": the token is checked against GitHub first and only then written to the OS keyring. */
 export function AddGithubModal({ onClose, hasWorkspace }: { onClose: () => void; hasWorkspace: boolean }) {
-  const existing = useConnectors((s) => s.instances.filter((i) => i.connectorType === "github"));
+  // Select the stable array and filter outside the selector: a selector that returns a NEW array on every call makes
+  // zustand v5 re-render forever, React gives up, and the whole window goes blank.
+  const instances = useConnectors((s) => s.instances);
+  const existing = useMemo(() => instances.filter((i) => i.connectorType === "github"), [instances]);
   const [label, setLabel] = useState("");
   const [alias, setAlias] = useState(existing.length === 0 ? "self-dev" : "");
   const [color, setColor] = useState<ColorTag>(nextColor(existing.map((i) => i.colorTag)));

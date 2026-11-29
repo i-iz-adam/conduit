@@ -545,6 +545,19 @@ impl GithubApi for OctocrabClient {
         Ok(CommentCreated { id: v.id, url: v.html_url })
     }
 
+    async fn create_issue(&self, repo: &RepoRef, new: &NewIssue) -> GhResult<IssueCreated> {
+        if new.title.trim().is_empty() {
+            return Err(GhError::Invalid("an issue needs a title".into()));
+        }
+        let mut body = json!({ "title": new.title, "body": new.body });
+        if !new.labels.is_empty() {
+            body["labels"] = json!(new.labels);
+        }
+        let r = self.call("POST", &repo_path(repo, "/issues"), Some(&body), "create an issue").await?;
+        let v: Value = serde_json::from_str(&r.body).map_err(|e| GhError::Parse(clean(&e.to_string())))?;
+        Ok(IssueCreated { number: v["number"].as_u64().ok_or_else(|| GhError::Parse("the response has no issue number".into()))?, url: v["html_url"].as_str().unwrap_or("").to_string() })
+    }
+
     async fn submit_review(&self, repo: &RepoRef, number: u64, review: &NewReview) -> GhResult<()> {
         // GitHub requires a body for REQUEST_CHANGES and COMMENT.
         if review.event != ReviewEvent::Approve && review.body.trim().is_empty() && review.comments.is_empty() {

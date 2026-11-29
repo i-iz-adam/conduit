@@ -49,3 +49,25 @@ Live data (`github_pr_get`): diff hunks with line numbers, check runs (polls eve
 * Review comments have no resolved/outdated flag (REST); the agent is told some may already be fixed.
 * Only the first 100 files / comments of a PR are shown (existing cap).
 * Preview needs the dev port free; a worktree's first `tauri dev` build takes many minutes.
+
+## Running Conduit while it develops itself
+
+Agent edits happen in the sibling worktree `..\conduit-wt-issue-N`, never in the folder your running Conduit was started from, so they cannot trigger a restart by themselves. A restart happens when the main tree changes: you merge a PR and `git pull`, or you edit by hand. With `pnpm tauri dev` Rust changes then rebuild and restart the app, which turns a run in progress into `interrupted` (Resume continues it; nothing is lost).
+
+Two ways to avoid surprise restarts (PowerShell):
+
+```powershell
+# A) keep using dev mode but stop the Rust file watcher (restart it yourself after a merge)
+pnpm tauri dev --no-watch
+
+# B) recommended while Conduit builds itself: run a stable debug build and rebuild only after you merge
+pnpm tauri build --debug --no-bundle
+.\src-tauri\target\debug\conduit.exe
+```
+
+Use the **Launch Preview Build** button to try a PR's changes: it runs in the worktree with `CONDUIT_PROFILE=dev` (separate data + keyring) and needs port 1420 free, so do not run it while a plain `pnpm tauri dev` of the main tree holds that port (another reason to prefer B for your daily Conduit).
+
+## Fixed after Slice 6 shipped
+
+* Blank screen on "Add GitHub Instance": `AddGithubModal` used a zustand selector that built a new array on each call (`s.instances.filter(...)`). zustand v5 re-renders forever on that, React unmounts the app. Fixed, and `src/lib/selectors.test.ts` now fails the build if any component does it again.
+* New tool `github_create_issues` (one approval card for the whole batch, skips titles that are already open). Pipeline runs also lose `github_comment` and `github_create_issues`, so an unattended agent has no way to write to GitHub except through the pipeline's own gated steps.
